@@ -31,6 +31,9 @@ COPY --chown=app:app documents/ ./documents/
 # Runtime folders: output/ holds accounts, sessions and Chroma indexes; logs/ holds JSON logs
 RUN mkdir -p output logs .cache/fastembed && chown -R app:app output logs .cache
 
+# Keep accounts, sessions, reports and indexes when the container is replaced
+VOLUME ["/app/output"]
+
 USER app
 
 EXPOSE 8080
