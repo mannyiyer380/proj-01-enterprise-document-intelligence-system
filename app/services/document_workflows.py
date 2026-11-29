@@ -1,29 +1,63 @@
 """Application orchestration, avoiding stateful LLM chains stored in global variables."""
 from __future__ import annotations
 
+from collections.abc import Iterator
+from dataclasses import replace
+from hashlib import sha256
 from pathlib import Path
 
 from fastapi import HTTPException
 
 from app.config.config import Settings
-from app.ai_module.schemas import AskRequest, ChatResponse, SourceHit
+from app.ai_module.schemas import AskRequest, ChatResponse, CompareResponse, DocumentAnalysis, DocumentWorkflow
 from app.ai_module.document_chat import DocumentChatService
 from app.ai_module.document_chat_graph import build_document_chat_graph
 from app.ai_module.document_compare import DocumentCompareService
 from app.ai_module.document_analysis import DocumentAnalysisService
-from app.ai_module.document_ingestion import DocumentIngestionService, ParsedDocument
+from app.ai_module.document_ingestion import DocumentIngestionService, ParsedDocument, parse_bytes
 from app.ai_module.document_ingestion import make_embedder
 from app.utils.model_provider import ModelProvider
 from app.ai_module.retrieval import IndexService
 from app.services.document_result_cache import DocumentResultCache
+from app.services.background_jobs import BackgroundJobs
+from app.services.instruction_defaults import InstructionDefaultsStore
+from app.services.request_limits import RequestLimits
 from app.services.result_reviews import ResultReviewStore
-from app.services.session_storage import SessionStorage
+from app.services.conversations import ConversationService
+from app.services.session_storage import SessionManifest, SessionStorage, StoredMessage
+
+
+def _document_result_key(
+    settings: Settings, user: str, version: int, *documents: tuple[str, str], custom_instructions: str = ""
+) -> tuple:
+    """Builds a cache key from the workflow, owner, settings, and version."""
+    models = {
+        "google": (settings.google_chat_model,),
+        "groq": (settings.groq_chat_model, *settings.groq_fallback_models),
+        "openai": (settings.openai_chat_model,),
+    }
+    return (
+        user, version, settings.llm_provider, models[settings.llm_provider],
+        settings.max_upload_mb, settings.max_pages, settings.max_extracted_chars,
+        documents,
+        sha256(custom_instructions.encode("utf-8")).hexdigest(),
+    )
 
 
 class PortalService:
+    """High-level orchestration of application services and workflows."""
     def __init__(self, settings: Settings):
+        """Initializes PortalService and stores its dependencies, settings, and runtime state."""
         self.settings = settings
+        self.analysis_settings = replace(
+            settings,
+            max_upload_mb=settings.max_analysis_file_mb,
+            max_pages=settings.max_analysis_pages,
+            max_extracted_chars=settings.max_analysis_extracted_chars,
+        )
         self.warehouse = SessionStorage(settings.storage_root / "sessions")
+        self.request_limits = RequestLimits(settings.storage_root / "request_limits.sqlite3", settings)
+        self.jobs = BackgroundJobs(settings.max_background_jobs_per_user)
         self.embedder = make_embedder(settings)
         self.index = IndexService(self.warehouse, self.embedder, settings)
         self.models = ModelProvider(settings)
@@ -32,50 +66,46 @@ class PortalService:
             chat_models = ModelProvider(settings, provider=settings.chat_provider)
         self.document_chat = DocumentChatService(settings, chat_models)
         self.document_chat_graph = build_document_chat_graph(self.document_chat, self.index)
+        self.conversations = ConversationService(
+            settings, self.warehouse, self.document_chat, self.document_chat_graph, self.index,
+        )
         self.document_ingestion = DocumentIngestionService(settings)
         self.document_analysis = DocumentAnalysisService(settings, self.models)
         self.document_compare = DocumentCompareService(settings, self.document_analysis)
         self.document_results = DocumentResultCache()
         self.result_reviews = ResultReviewStore(settings.storage_root / "result_reviews")
+        self.instructions = InstructionDefaultsStore(settings.storage_root / "instruction_defaults")
 
-    def create_session(self, user: str) -> dict:
-        return self.warehouse.create(user)
+    def create_session(self, user: str, name: str = "My Knowledge Base") -> dict:
+        """Creates session."""
+        return self.warehouse.create(user, name)
+
+    def list_knowledge_bases(self, user: str) -> list[dict]:
+        """Lists knowledge bases."""
+        return self.warehouse.list_owned(user)
 
     def session_detail(self, sid: str, user: str) -> dict:
+        """Returns an owned knowledge base with its documents and chat history."""
         with self.warehouse.lock:
             manifest = self.warehouse.owned(sid, user)
-            history = self._read_chat_history(self.warehouse.path(sid) / "history.json")
+            history = self.conversations.read_document_history(sid)
         return dict(self.warehouse.public_manifest(manifest), history=history)
 
-    def _read_chat_history(self, path: Path) -> list[dict]:
-        history = self.warehouse.read_json(path)
-        for index, turn in enumerate(history):
-            if turn.get("role") == "assistant" and self.document_chat.is_unsupported_answer(turn.get("content", "")):
-                turn["sources"] = []
-            if turn.get("role") != "user" or turn.get("answer_kind") == "general":
-                continue
-            if not self.document_chat.is_small_talk(turn.get("content", "")):
-                continue
-            turn["answer_kind"] = "general"
-            if index + 1 < len(history):
-                reply = history[index + 1]
-                if reply.get("role") == "assistant" and reply.get("conversation_id") == turn.get("conversation_id"):
-                    reply.update(answer_kind="general", sources=[])
-        return history
-
     def ingest(self, sid: str, user: str, documents: list[ParsedDocument]) -> dict:
+        """Indexes parsed documents into an owned knowledge base."""
         return self.index.add(sid, user, documents)
+
+    def ingest_uploads(self, sid: str, user: str, uploads: list[tuple[str, bytes]]) -> dict:
+        """Validates uploaded files and indexes their parsed content."""
+        result = self.ingest(sid, user, [parse_bytes(name, content, self.settings) for name, content in uploads])
+        return dict(result, session_id=sid)
 
     def ingest_dataset(self, sid: str, user: str) -> dict:
         """Load supported documents from the configured, server-owned dataset folder."""
         self.warehouse.owned(sid, user)
         dataset_key, _ = self.document_ingestion.dataset_snapshot()
         documents, skipped, discovered = self.document_ingestion.load_dataset()
-        with self.warehouse.lock:
-            result = self.ingest(sid, user, documents)
-            manifest = self.warehouse.owned(sid, user)
-            manifest["dataset_key"] = dataset_key
-            self.warehouse.write_json(self.warehouse.path(sid) / "manifest.json", manifest)
+        result = self.index.add(sid, user, documents, dataset_key=dataset_key)
         return dict(
             result,
             discovered_files=discovered,
@@ -84,6 +114,7 @@ class PortalService:
         )
 
     def saved_dataset_session(self, user: str) -> dict | None:
+        """Finds the user's existing indexed server-dataset session."""
         try:
             dataset_key, dataset_documents = self.document_ingestion.dataset_snapshot()
         except HTTPException as error:
@@ -91,115 +122,123 @@ class PortalService:
                 return None
             raise
 
-        matches = []
-        with self.warehouse.lock:
-            for folder in self.warehouse.root.iterdir():
-                if not folder.is_dir():
+        matches: list[SessionManifest] = []
+        for folder in self.warehouse.root.iterdir():
+            if not folder.is_dir():
+                continue
+            try:
+                manifest = self.warehouse.owned(folder.name, user)
+            except HTTPException as error:
+                if error.status_code in (400, 404):
                     continue
-                try:
-                    manifest = self.warehouse.owned(folder.name, user)
-                except HTTPException as error:
-                    if error.status_code in (400, 404):
-                        continue
-                    raise
-                except OSError:
+                raise
+            except OSError:
+                continue
+            indexed = {(doc["name"], doc["sha256"]) for doc in manifest["documents"]}
+            if "dataset_key" in manifest:
+                if manifest["dataset_key"] != dataset_key or not indexed <= dataset_documents:
                     continue
-                indexed = {(doc["name"], doc["sha256"]) for doc in manifest["documents"]}
-                if "dataset_key" in manifest:
-                    if manifest["dataset_key"] != dataset_key or not indexed <= dataset_documents:
-                        continue
-                else:
-                    if not indexed or indexed != dataset_documents:
-                        continue
-                matches.append(manifest)
+            elif not indexed or indexed != dataset_documents:
+                continue
+            matches.append(manifest)
 
-            for manifest in sorted(matches, key=lambda item: item["created_at"], reverse=True):
-                sid = manifest["session_id"]
+        for manifest in sorted(matches, key=lambda item: item["created_at"], reverse=True):
+            sid = manifest["session_id"]
+            with self.warehouse.index_locks.hold(sid):
                 if self.index.has_saved_index(sid, manifest):
                     return self.session_detail(sid, user)
         return None
 
-    def general_chat_history(self, user: str, conversation_id: str) -> list[dict]:
-        with self.warehouse.general_chat_lock:
-            history = self.warehouse.read_json(self.warehouse.general_history_path(user))
-        return self._conversation(history, conversation_id)
+    def general_chat_history(self, user: str, conversation_id: str) -> list[StoredMessage]:
+        """Returns the owner's saved general-chat history."""
+        return self.conversations.general_chat_history(user, conversation_id)
+
+    def list_conversations(self, user: str, sid: str | None = None) -> list[dict]:
+        """Lists conversations."""
+        return self.conversations.list_conversations(user, sid)
+
+    def get_conversation(
+        self, user: str, conversation_id: str, sid: str | None = None,
+    ) -> list[StoredMessage]:
+        """Returns one saved conversation, optionally limited to a knowledge base."""
+        return self.conversations.get_conversation(user, conversation_id, sid)
 
     def direct_chat(self, data: AskRequest, user: str | None = None) -> ChatResponse:
-        if user is None or data.conversation_id is None:
-            return self._answer_general_chat(data.question, [])
-
-        with self.warehouse.general_chat_lock:
-            path = self.warehouse.general_history_path(user)
-            history = self.warehouse.read_json(path)
-            result = self._answer_general_chat(data.question, self._conversation(history, data.conversation_id))
-            self._save_chat_turns(path, history, data, result)
-        return result
-
-    def _answer_general_chat(self, question: str, history: list[dict]) -> ChatResponse:
-        answer = self.document_chat.general_reply(question, history=history, documents=[])
-        if answer is None:
-            raise HTTPException(409, "Use Load Dataset or Upload Documents before asking about files.")
-        return self._general_chat_response(answer)
-
-    def _general_chat_response(self, answer: str, sid: str | None = None) -> ChatResponse:
-        return ChatResponse(
-            answer=answer, sources=[], session_id=sid, mode=self.settings.chat_provider, answer_kind="general",
-        )
-
-    @staticmethod
-    def _conversation(history: list[dict], conversation_id: str | None) -> list[dict]:
-        return [turn for turn in history if turn.get("conversation_id") == conversation_id]
-
-    def _save_chat_turns(self, path: Path, history: list[dict], data: AskRequest, result: ChatResponse) -> None:
-        turns = [
-            {"role": "user", "content": data.question, "answer_kind": result.answer_kind},
-            {
-                "role": "assistant", "content": result.answer, "answer_kind": result.answer_kind,
-                "sources": [source.model_dump() for source in result.sources],
-            },
-        ]
-        if data.conversation_id is not None:
-            for turn in turns:
-                turn["conversation_id"] = data.conversation_id
-        self.warehouse.write_json(path, (history + turns)[-40:])
+        """Answers a general chat question without document retrieval."""
+        return self.conversations.direct_chat(data, user)
 
     def chat(self, sid: str, user: str, data: AskRequest) -> ChatResponse:
-        with self.warehouse.lock:
-            manifest = self.warehouse.owned(sid, user)
-            path = self.warehouse.path(sid) / "history.json"
-            history = self._read_chat_history(path)
-            conversation = self._conversation(history, data.conversation_id)
-            answer = self.document_chat.general_reply(
-                data.question, conversation, [doc["name"] for doc in manifest["documents"]],
-            )
-            if answer is not None:
-                result = self._general_chat_response(answer, sid)
-            else:
-                document_history = [turn for turn in conversation if turn.get("answer_kind") != "general"]
-                state = self.document_chat_graph.invoke({
-                    "session_id": sid,
-                    "user": user,
-                    "question": data.question,
-                    "history": document_history,
-                    "top_k": data.top_k,
-                })
-                result = ChatResponse(
-                    answer=state["answer"],
-                    sources=[
-                        SourceHit(
-                            document=hit["document"], page=hit["page"],
-                            score=hit["score"], excerpt=hit["text"][:350],
-                        )
-                        for hit in state["cited_hits"]
-                    ],
-                    session_id=sid,
-                    mode=self.settings.chat_provider,
-                )
-            self._save_chat_turns(path, history, data, result)
-        return result
+        """Answers a question using documents in the selected knowledge base."""
+        return self.conversations.chat(sid, user, data)
+
+    def direct_chat_stream(self, data: AskRequest, user: str) -> Iterator[dict]:
+        """Streams a general chat answer."""
+        return self.conversations.direct_chat_stream(data, user)
+
+    def chat_stream(self, sid: str, user: str, data: AskRequest) -> Iterator[dict]:
+        """Streams an answer grounded in the selected knowledge base."""
+        return self.conversations.chat_stream(sid, user, data)
 
     def analyze(self, doc: ParsedDocument, custom_instructions: str = ""):
+        """Runs the document analysis workflow."""
         return self.document_analysis.analyze(doc, custom_instructions)
 
     def compare(self, ref: ParsedDocument, updated: ParsedDocument, custom_instructions: str = ""):
+        """Runs the document comparison workflow."""
         return self.document_compare.compare(ref, updated, custom_instructions)
+
+    def _revision_instructions(
+        self, user: str, workflow: DocumentWorkflow, source_files: list[list[str]], review_id: str, instructions: str,
+    ) -> str:
+        """Combines saved feedback and user instructions for a report revision."""
+        note = self.result_reviews.revision_note(review_id, user, workflow, source_files)
+        if not instructions:
+            return note
+        return f"Original preferences:\n{instructions}\n\nLatest review instructions (take priority):\n{note}"
+
+    def analyze_upload(
+        self, user: str, upload: tuple[str, bytes], instructions: str, revision_of: str | None = None,
+    ) -> tuple[DocumentAnalysis, str]:
+        """Analyzes an uploaded document and saves the report for review."""
+        name, content = upload
+        instructions = instructions.strip()
+        settings = self.analysis_settings
+        digest = sha256(content).hexdigest()
+        source_files = [[name, digest]]
+
+        def generate(preferences: str) -> DocumentAnalysis:
+            """Parses the uploaded file and creates its analysis result."""
+            return self.analyze(parse_bytes(name, content, settings), preferences)
+
+        if revision_of is not None:
+            result = generate(self._revision_instructions(user, "analysis", source_files, revision_of, instructions))
+        else:
+            key = _document_result_key(settings, user, 1, (name, digest), custom_instructions=instructions)
+            result = self.document_results.resolve(
+                "document_analysis", key, DocumentAnalysis, lambda: generate(instructions),
+            )
+        return result, self.result_reviews.create(user, "analysis", source_files, result, revision_of)
+
+    def compare_upload(
+        self, user: str, reference: tuple[str, bytes], actual: tuple[str, bytes], instructions: str,
+        revision_of: str | None = None,
+    ) -> tuple[CompareResponse, str]:
+        """Compares two uploaded documents and saves the report for review."""
+        instructions = instructions.strip()
+        source_files = [[name, sha256(content).hexdigest()] for name, content in (reference, actual)]
+
+        def generate(preferences: str) -> CompareResponse:
+            """Parses both uploaded files and creates their comparison result."""
+            return self.compare(parse_bytes(*reference, self.settings), parse_bytes(*actual, self.settings), preferences)
+
+        if revision_of is not None:
+            result = generate(self._revision_instructions(user, "compare", source_files, revision_of, instructions))
+        else:
+            key = _document_result_key(
+                self.settings, user, 1, *((Path(name).suffix.lower(), digest) for name, digest in source_files),
+                custom_instructions=instructions,
+            )
+            result = self.document_results.resolve(
+                "document_compare", key, CompareResponse, lambda: generate(instructions),
+            )
+        return result, self.result_reviews.create(user, "compare", source_files, result, revision_of)

@@ -10,6 +10,7 @@ import zipfile
 from dataclasses import dataclass, replace
 from functools import cached_property
 from pathlib import Path
+from threading import Lock
 from typing import Protocol
 
 
@@ -21,18 +22,26 @@ from app.utils.custom_logger import LOGGER_NAME
 
 SUPPORTED = {".pdf", ".docx", ".txt"}
 LOCAL_EMBEDDING_MODEL = "BAAI/bge-small-en-v1.5"
+PDF_PARSE_LOCK = Lock()
 logger = get_logger(LOGGER_NAME)
 
 
 class Embedder(Protocol):
-    def embed_documents(self, texts: list[str]) -> list[list[float]]: ...
-    def embed_query(self, text: str) -> list[float]: ...
+    """Protocol for document and query vector-generation providers."""
+    def embed_documents(self, texts: list[str]) -> list[list[float]]:
+        """Creates embedding vectors for a list of document passages."""
+        ...
+    def embed_query(self, text: str) -> list[float]:
+        """Creates an embedding vector for one search query."""
+        ...
 
 
 
 
 class HuggingFaceCreditsUnavailable(HTTPException):
+    """Signals that hosted Hugging Face embedding credits are unavailable."""
     def __init__(self):
+        """Initializes HuggingFaceCreditsUnavailable and stores its dependencies, settings, and runtime state."""
         super().__init__(503, "Hugging Face embedding credits are unavailable. Load the documents in a new session to use local embeddings.")
 
 
@@ -41,6 +50,7 @@ class LocalHuggingFaceEmbeddings:
 
     @cached_property
     def model(self):
+        """Loads and reuses the local BGE embedding model."""
         from fastembed import TextEmbedding
 
         logger.info(
@@ -56,9 +66,11 @@ class LocalHuggingFaceEmbeddings:
             ) from exc
 
     def embed_documents(self, texts: list[str]) -> list[list[float]]:
+        """Embeds documents."""
         return [vector.tolist() for vector in self.model.passage_embed(texts, batch_size=32)]
 
     def embed_query(self, text: str) -> list[float]:
+        """Embeds query."""
         return next(self.model.query_embed(text)).tolist()
 
 
@@ -66,6 +78,7 @@ class HuggingFaceEmbeddings:
     """Request sentence embeddings from the Hugging Face Inference API."""
 
     def __init__(self, model_name: str, token: str):
+        """Initializes HuggingFaceEmbeddings and stores its dependencies, settings, and runtime state."""
         from huggingface_hub import InferenceClient
 
         self.client = InferenceClient(
@@ -73,6 +86,7 @@ class HuggingFaceEmbeddings:
         )
 
     def _embed(self, texts: list[str]) -> list[list[float]]:
+        """Requests vectors from Hugging Face and validates the returned shape."""
         from huggingface_hub.errors import HfHubHTTPError, InferenceTimeoutError
         from httpx import RequestError
 
@@ -109,6 +123,7 @@ class HuggingFaceEmbeddings:
         return vectors.tolist()
 
     def embed_documents(self, texts: list[str]) -> list[list[float]]:
+        """Embeds documents."""
         batch_size = 32
         vectors = []
         for start in range(0, len(texts), batch_size):
@@ -116,6 +131,7 @@ class HuggingFaceEmbeddings:
         return vectors
 
     def embed_query(self, text: str) -> list[float]:
+        """Embeds query."""
         return self._embed([text])[0]
 
 
@@ -133,18 +149,21 @@ def make_embedder(settings: Settings) -> Embedder:
 
 @dataclass(frozen=True)
 class Page:
+    """Extracted text and number for one source page."""
     number: int
     text: str
 
 
 @dataclass(frozen=True)
 class ParsedDocument:
+    """Validated filename, original bytes, and extracted pages."""
     filename: str
     content: bytes
     pages: list[Page]
 
 
 def clean_filename(filename: str | None) -> str:
+    """Rejects unsafe or invalid upload names."""
     if not filename:
         raise HTTPException(status_code=400, detail="Filename is required")
     # Windows path separators are also invalid even on Linux.
@@ -156,6 +175,7 @@ def clean_filename(filename: str | None) -> str:
 
 
 async def read_upload_bytes(upload: UploadFile, settings: Settings) -> tuple[str, bytes]:
+    """Reads bounded upload bytes and validates the name, size, and file type."""
     name = clean_filename(upload.filename)
     max_bytes = settings.max_upload_mb * 1024 * 1024
     # Read at most max_bytes+1, rather than trusting Content-Length.
@@ -166,12 +186,8 @@ async def read_upload_bytes(upload: UploadFile, settings: Settings) -> tuple[str
     return name, raw
 
 
-async def read_upload(upload: UploadFile, settings: Settings) -> ParsedDocument:
-    name, raw = await read_upload_bytes(upload, settings)
-    return parse_bytes(name, raw, settings)
-
-
 def validate_file_type(name: str, content: bytes) -> str:
+    """Validates file type."""
     extension = Path(name).suffix.lower()
     if extension not in SUPPORTED:
         raise HTTPException(status_code=415, detail="Supported extensions: .pdf, .docx, .txt")
@@ -181,6 +197,7 @@ def validate_file_type(name: str, content: bytes) -> str:
 
 
 def parse_bytes(filename: str, content: bytes, settings: Settings) -> ParsedDocument:
+    """Extracts page-aware text from validated PDF, DOCX, or UTF-8 TXT bytes."""
     name = clean_filename(filename)
     extension = validate_file_type(name, content)
     if len(content) > settings.max_upload_mb * 1024 * 1024:
@@ -192,12 +209,20 @@ def parse_bytes(filename: str, content: bytes, settings: Settings) -> ParsedDocu
             if not content.startswith(b"%PDF-"):
                 raise HTTPException(422, "The file does not have a valid PDF header.")
             import fitz
-            with fitz.open(stream=content, filetype="pdf") as pdf:
+            # PyMuPDF does not support concurrent use from multiple threads.
+            with PDF_PARSE_LOCK, fitz.open(stream=content, filetype="pdf") as pdf:
                 if pdf.is_encrypted:
                     raise HTTPException(422, "Password-protected PDFs are not supported.")
                 if len(pdf) > settings.max_pages:
                     raise HTTPException(status_code=413, detail="Too many PDF pages")
-                pages = [Page(i + 1, (page.get_text("text") or "").strip()) for i, page in enumerate(pdf)]
+                pages = []
+                extracted_chars = 0
+                for number, page in enumerate(pdf, start=1):
+                    text = (page.get_text("text") or "").strip()
+                    extracted_chars += len(text)
+                    if extracted_chars > settings.max_extracted_chars:
+                        raise HTTPException(413, f"Extracted text exceeds {settings.max_extracted_chars:,} characters")
+                    pages.append(Page(number, text))
         elif extension == ".docx":
             if not zipfile.is_zipfile(io.BytesIO(content)):
                 raise HTTPException(422, "The file is not a valid DOCX archive.")
@@ -235,6 +260,7 @@ def parse_bytes(filename: str, content: bytes, settings: Settings) -> ParsedDocu
 
 
 def chunk_pages(doc: ParsedDocument, chunk_size: int, overlap: int) -> list[dict]:
+    """Splits text into overlapping chunks while retaining page references."""
     chunks: list[dict] = []
     for page in doc.pages:
         text = page.text
@@ -261,9 +287,11 @@ class DocumentIngestionService:
     """Parse and validate files from the configured server dataset."""
 
     def __init__(self, settings: Settings):
+        """Initializes DocumentIngestionService and stores its dependencies, settings, and runtime state."""
         self.settings = settings
 
     def dataset_files(self) -> list[Path]:
+        """Finds supported files in the configured dataset directory."""
         dataset_dir = self.settings.dataset_dir
         if not dataset_dir.is_dir():
             raise HTTPException(status_code=404, detail="Dataset folder is not available")
@@ -316,6 +344,7 @@ class DocumentIngestionService:
         return key, documents
 
     def load_dataset(self) -> tuple[list[ParsedDocument], list[dict[str, str]], int]:
+        """Parses dataset files and records any skipped files."""
         dataset_dir = self.settings.dataset_dir
         files = self.dataset_files()
         logger.info("dataset_files_found", message="Found files in the server dataset. Reading them for indexing.", files=len(files))

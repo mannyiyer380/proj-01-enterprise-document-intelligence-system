@@ -4,24 +4,20 @@ from __future__ import annotations
 import os
 import uuid
 from contextlib import asynccontextmanager
-from http import HTTPStatus
 from pathlib import Path
 from time import perf_counter
 
+import bleach
+import markdown
 from fastapi import FastAPI, Request
 from fastapi.exception_handlers import http_exception_handler, request_validation_exception_handler
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse, JSONResponse, RedirectResponse
+from fastapi.openapi.docs import get_swagger_ui_html
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
-from google.api_core.exceptions import GoogleAPICallError
-from groq import APIConnectionError, APIStatusError, APITimeoutError, RateLimitError
 from langchain_core.exceptions import OutputParserException
-from openai import APIConnectionError as OpenAIConnectionError
-from openai import APIStatusError as OpenAIStatusError
-from openai import APITimeoutError as OpenAITimeoutError
-from openai import AuthenticationError as OpenAIAuthenticationError
-from openai import RateLimitError as OpenAIRateLimitError
+from starlette.concurrency import run_in_threadpool
 from starlette.exceptions import HTTPException as StarletteHTTPException
 from structlog import get_logger
 from structlog.contextvars import bind_contextvars, reset_contextvars
@@ -32,37 +28,34 @@ from app.services.accounts import AccountStore, LOGIN_COOKIE
 from app.config.config import Settings
 from app.utils.custom_exception import DocumentIntelligenceError
 from app.utils.custom_logger import LOGGER_NAME, DocumentIntelligenceLogger
+from app.utils.provider_errors import provider_failure
 from app.services.document_workflows import PortalService
 
 UI = Path(__file__).resolve().parent / "ui"
+PROJECT_README = UI.parent.parent / "README.md"
 logger = get_logger(LOGGER_NAME)
+DOCS_TAGS = {
+    "a", "blockquote", "br", "code", "del", "div", "em", "h1", "h2", "h3",
+    "h4", "h5", "h6", "hr", "li", "ol", "p", "pre", "strong", "sub", "sup",
+    "table", "tbody", "td", "th", "thead", "tr", "ul",
+}
+DOCS_ATTRIBUTES = {
+    "*": ["class", "id"],
+    "a": ["href", "title", "class", "id"],
+    "td": ["align"],
+    "th": ["align"],
+}
 
 
 def log_failure(event: str, message: str, error: Exception, status_code: int, **details) -> None:
+    """Writes a structured log entry for a handled request failure."""
     diagnostics = DocumentIntelligenceError(message, error)
     write = logger.error if status_code >= 500 else logger.warning
     write(event, message=message, status_code=status_code, **diagnostics.log_fields(), **details)
 
 
 def log_unexpected_failure(error: Exception) -> None:
-    upstream = error.__cause__ or error
-    if isinstance(upstream, (APIStatusError, OpenAIStatusError, GoogleAPICallError)):
-        if isinstance(upstream, APIStatusError):
-            provider, upstream_status = "Groq", upstream.status_code
-        elif isinstance(upstream, OpenAIStatusError):
-            provider, upstream_status = "OpenAI", upstream.status_code
-        else:
-            provider, upstream_status = "Google", upstream.code
-        try:
-            reason = HTTPStatus(upstream_status).phrase
-        except ValueError:
-            reason = type(upstream).__name__
-        log_failure(
-            "model_provider_request_failed",
-            f"{provider} could not complete the model request ({reason}).",
-            error, 500, provider=provider, upstream_status=upstream_status,
-        )
-        return
+    """Logs an unexpected error without exposing sensitive details."""
     if isinstance(error, OSError):
         reason = os.strerror(error.errno) if error.errno is not None else "Check disk space and file permissions."
         log_failure(
@@ -79,6 +72,7 @@ def log_unexpected_failure(error: Exception) -> None:
 
 
 def create_app(settings: Settings | None = None) -> FastAPI:
+    """Creates app."""
     try:
         conf = (settings or Settings.from_env()).validate()
         portal = PortalService(conf)
@@ -95,6 +89,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     @asynccontextmanager
     async def lifespan(application: FastAPI):
+        """Initializes application services on startup and closes them on shutdown."""
         with DocumentIntelligenceLogger() as logger_factory:
             run_logger = logger_factory.get_logger()
             if accounts is not None:
@@ -114,12 +109,15 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             try:
                 yield
             finally:
+                await run_in_threadpool(portal.jobs.shutdown)
                 run_logger.info("app_stopped", message="The document portal shut down.")
 
     app = FastAPI(
         title="Document Intelligence Portal V2",
         version="2.0.0",
         lifespan=lifespan,
+        docs_url=None,
+        redoc_url=None,
     )
     app.state.settings = conf
     app.state.portal = portal
@@ -138,10 +136,46 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     @app.get("/", include_in_schema=False)
     def index() -> FileResponse:
+        """Serves the public landing page."""
         return FileResponse(UI / "index.html", headers={"Cache-Control": "no-store"})
+
+    @app.get("/docs", include_in_schema=False)
+    def project_docs() -> HTMLResponse:
+        """Serves the project README as the documentation page."""
+        renderer = markdown.Markdown(extensions=["fenced_code", "sane_lists", "tables", "toc"])
+        rendered_content = renderer.convert(PROJECT_README.read_text(encoding="utf-8"))
+        sanitized_content = bleach.clean(
+            rendered_content,
+            tags=DOCS_TAGS,
+            attributes=DOCS_ATTRIBUTES,
+            protocols={"http", "https", "mailto"},
+            strip=True,
+        )
+        sanitized_toc = bleach.clean(
+            renderer.toc,
+            tags=DOCS_TAGS,
+            attributes=DOCS_ATTRIBUTES,
+            protocols={"http", "https", "mailto"},
+            strip=True,
+        )
+        template = (UI / "docs.html").read_text(encoding="utf-8")
+        page = template.replace("<!-- DOCUMENTATION_TOC -->", sanitized_toc)
+        page = page.replace("<!-- DOCUMENTATION_CONTENT -->", sanitized_content)
+        return HTMLResponse(page, headers={"Cache-Control": "no-store"})
+
+    @app.get("/api-reference", include_in_schema=False)
+    def api_reference() -> HTMLResponse:
+        """Serves the interactive FastAPI API reference."""
+        if app.openapi_url is None:
+            raise RuntimeError("The OpenAPI schema is disabled.")
+        return get_swagger_ui_html(
+            openapi_url=app.openapi_url,
+            title=f"{app.title} | API Reference",
+        )
 
     @app.get("/workspace", include_in_schema=False, response_model=None)
     def workspace(request: Request) -> FileResponse | RedirectResponse:
+        """Serves the authenticated document workspace."""
         if accounts is not None and accounts.session_owner(request.cookies.get(LOGIN_COOKIE)) is None:
             return RedirectResponse("/login", headers={"Cache-Control": "no-store"})
         return FileResponse(UI / "workspace.html", headers={"Cache-Control": "no-store"})
@@ -149,18 +183,21 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     @app.get("/login", include_in_schema=False, response_model=None)
     @app.get("/signup", include_in_schema=False, response_model=None)
     def account_page(request: Request) -> FileResponse | RedirectResponse:
+        """Serves the login or signup page."""
         if accounts is None or accounts.session_owner(request.cookies.get(LOGIN_COOKIE)):
             return RedirectResponse("/workspace", headers={"Cache-Control": "no-store"})
         return FileResponse(UI / "account.html", headers={"Cache-Control": "no-store"})
 
     @app.exception_handler(StarletteHTTPException)
     async def log_http_exception(request: Request, exc: StarletteHTTPException):
+        """Logs an HTTP error and returns a safe error response."""
         detail = exc.detail if isinstance(exc.detail, str) else "The request could not be completed."
         log_failure("handled_http_error", detail, exc, exc.status_code)
         return await http_exception_handler(request, exc)
 
     @app.exception_handler(RequestValidationError)
     async def log_validation_error(request: Request, exc: RequestValidationError):
+        """Logs request validation failures and returns a safe response."""
         fields = [
             {"field": ".".join(map(str, error["loc"])), "issue": error["type"]}
             for error in exc.errors()
@@ -172,44 +209,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         )
         return await request_validation_exception_handler(request, exc)
 
-    @app.exception_handler(RateLimitError)
-    @app.exception_handler(OpenAIRateLimitError)
-    async def handle_model_rate_limit(request: Request, exc: RateLimitError | OpenAIRateLimitError):
-        provider = "OpenAI" if isinstance(exc, OpenAIRateLimitError) else "Groq"
-        retry_after = exc.response.headers.get("retry-after", "").strip()
-        headers = {}
-        detail = f"{provider} rate limit reached. Please try again later."
-        if isinstance(exc, OpenAIRateLimitError) and exc.code == "insufficient_quota":
-            detail = "OpenAI API quota is exhausted. Check your API usage or billing."
-        elif retry_after.isascii() and retry_after.isdecimal():
-            headers["Retry-After"] = retry_after
-            detail = f"{provider} rate limit reached. Try again in about {retry_after} seconds."
-        log_failure(
-            "model_provider_rate_limit", detail, exc, 429,
-            provider=provider, retry_after=headers.get("Retry-After"),
-        )
-        return JSONResponse(status_code=429, content={"detail": detail}, headers=headers)
-
-    @app.exception_handler(APIConnectionError)
-    @app.exception_handler(OpenAIConnectionError)
-    async def handle_model_connection_error(request: Request, exc: APIConnectionError | OpenAIConnectionError):
-        provider = "OpenAI" if isinstance(exc, OpenAIConnectionError) else "Groq"
-        timed_out = isinstance(exc, (APITimeoutError, OpenAITimeoutError))
-        status_code = 504 if timed_out else 502
-        detail = f"{provider} did not respond in time." if timed_out else f"EDIS could not reach {provider}."
-        log_failure("model_provider_connection_error", detail, exc, status_code, provider=provider)
-        return JSONResponse(
-            status_code=status_code, content={"detail": f"{detail} Please try again."},
-        )
-
-    @app.exception_handler(OpenAIAuthenticationError)
-    async def handle_openai_auth_error(request: Request, exc: OpenAIAuthenticationError):
-        detail = "OpenAI rejected the API credentials. Check OPENAI_API_KEY in the server configuration."
-        log_failure("openai_authentication_failed", detail, exc, 502, provider="OpenAI")
-        return JSONResponse(status_code=502, content={"detail": detail})
-
     @app.exception_handler(OutputParserException)
     async def handle_invalid_model_output(request: Request, exc: OutputParserException):
+        """Handles invalid model output without returning internal details."""
         log_failure(
             "invalid_model_output", "The model response did not match the expected output format.",
             exc, 502,
@@ -218,6 +220,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     @app.middleware("http")
     async def request_id(request: Request, call_next):
+        """Adds a request ID to the request context and response headers."""
         cid = uuid.uuid4().hex[:12]
         started_at = perf_counter()
         context = bind_contextvars(request_id=cid)
@@ -225,18 +228,28 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             try:
                 origin = request.headers.get("origin")
                 expected_origin = f"{request.url.scheme}://{request.url.netloc}"
-                if accounts is not None and request.method in ("POST", "DELETE") and origin and origin != expected_origin:
+                if accounts is not None and request.method in ("POST", "PUT", "DELETE") and origin and origin != expected_origin:
                     raise StarletteHTTPException(status_code=403, detail="Use EDIS from the same origin.")
                 else:
                     response = await call_next(request)
             except StarletteHTTPException as error:
                 response = await log_http_exception(request, error)
             except Exception as error:
-                log_unexpected_failure(error)
-                response = JSONResponse(
-                    status_code=500,
-                    content={"detail": "Internal server error", "request_id": cid},
-                )
+                failure = provider_failure(error)
+                if failure is None:
+                    log_unexpected_failure(error)
+                    response = JSONResponse(
+                        status_code=500, content={"detail": "Internal server error", "request_id": cid},
+                    )
+                else:
+                    headers = {"Retry-After": failure.retry_after} if failure.retry_after else {}
+                    log_failure(
+                        "model_provider_request_failed", failure.detail, error, failure.status_code,
+                        upstream_status=failure.upstream_status, retry_after=failure.retry_after,
+                    )
+                    response = JSONResponse(
+                        status_code=failure.status_code, content={"detail": failure.detail}, headers=headers,
+                    )
             route = request.scope.get("route")
             log_request = logger.warning if response.status_code >= 400 else logger.info
             log_request(
