@@ -2,7 +2,7 @@
 
 EDIS is a FastAPI web app for working with business documents (PDF, DOCX, TXT) using LLMs. It can:
 
-- **Chat with documents (RAG):** upload files or load the bundled dataset, then ask questions. Replies stream in as they're generated, and cite the document, page and an excerpt. You can preview a cited page with the excerpt highlighted.
+- **Chat with documents (RAG):** upload files, or click **Load Dataset** to review the bundled files and **Create** a named knowledge base from them, then ask questions. Replies stream in as they're generated, and cite the document, page and an excerpt. You can preview a cited page with the excerpt highlighted.
 - **Keep knowledge bases and chat history:** create and switch between named knowledge bases, delete single files from the Document Library, and reopen earlier conversations from Chat History.
 - **Analyze a document:** extract its title, summary, keywords and language.
 - **Compare two documents:** summarize the differences page by page for PDFs, or section by section for long unpaginated files.
@@ -20,7 +20,7 @@ The sample dataset in `documents/` contains Indian financial and regulatory docu
 | LLMs | OpenAI, Groq or Google Gemini through LangChain |
 | Workflows | LangGraph graphs for document chat, analysis (sections summarised in parallel) and comparison (pages compared in parallel) |
 | Result cache | In-memory `cachetools` cache for analysis and comparison results |
-| Background jobs | Larger uploads, dataset loads, analyses and comparisons run in a per-process job queue |
+| Background jobs | Larger uploads, dataset indexing, analyses and comparisons run in a per-process job queue |
 | Request limits | SQLite-backed per-account and per-IP budgets |
 | Retrieval ranking | Weak matches dropped, then re-ranked by similarity and question-word overlap |
 | Tracing | Optional LangSmith tracing |
@@ -52,7 +52,7 @@ tests/                   # Pytest suite (model calls are mocked)
 
 | Layer | Status | What EDIS includes |
 | --- | --- | --- |
-| UI | ✅ | HTML, CSS and JavaScript. Login, signup and workspace pages. |
+| UI | ✅ | HTML, CSS and JavaScript. Login, signup and workspace pages, with a collapsible sidebar you can drag to resize. |
 | API | ✅ | FastAPI endpoints for upload, streaming chat, analysis, comparison, review, reports, background jobs and health checks. |
 | AI | ✅ | LangChain and LangGraph workflows. OpenAI is the default provider; Groq and Gemini can be selected with `LLM_PROVIDER`. |
 | Data | ✅ | Chroma vector index, SQLite for accounts and request limits, and local JSON storage for chat history, reports and review decisions. |
@@ -60,7 +60,7 @@ tests/                   # Pytest suite (model calls are mocked)
 | Monitoring / tracing | ✅ | `structlog` JSONL logs, request IDs and optional LangSmith traces. Infrastructure dashboards and alerts are pending. |
 | Evaluation | ✅ | An offline Document Chat benchmark that checks facts, citations, missing evidence and routing. |
 | Security | ✅ | Login, password hashing, JWT support, session ownership, upload validation, request limits and trace masking. |
-| Testing | ✅ | GitHub Actions runs Flake8, pytest, `pip-audit`, Bandit and a Docker build on pushes and pull requests. 66 tests pass locally. |
+| Testing | ✅ | GitHub Actions runs Flake8, pytest, `pip-audit`, Bandit and a Docker build on pushes and pull requests. 67 tests pass locally. |
 
 ### Features
 
@@ -126,7 +126,7 @@ LLM_PROVIDER=google GOOGLE_CHAT_MODEL=gemini-3.5-flash-lite uvicorn app.main:app
 uvicorn app.main:app --reload --port 8080
 ```
 
-Open <http://localhost:8080>, create an account, then either click **Load Dataset** to index `documents/` or upload your own files.
+Open <http://localhost:8080>, create an account, then either upload your own files, or click **Load Dataset** to see the files in `documents/`, type a knowledge-base name and click **Create** to index them.
 
 - Project documentation (this README): <http://localhost:8080/docs>
 - Interactive API reference (Swagger): <http://localhost:8080/api-reference>
@@ -167,7 +167,7 @@ Open **My Reports** in the workspace to find your saved summaries and comparison
 
 | Scope | Default |
 | --- | --- |
-| Chat, upload, dataset load, analysis and comparison | 30 requests per minute and 100 per UTC day for each account |
+| Chat, upload, dataset indexing, analysis and comparison | 30 requests per minute and 100 per UTC day for each account |
 | Signup and login | 10 attempts per minute per client IP |
 | Analysis input | 15 MB, 150 PDF pages and 500,000 extracted characters per file |
 | Comparison input | 15 MB, 100 PDF pages and 500,000 extracted characters per file |
@@ -177,7 +177,7 @@ Open **My Reports** in the workspace to find your saved summaries and comparison
 
 Each limit can be overridden with an environment variable (`REQUESTS_PER_MINUTE`, `MAX_ANALYSIS_PAGES`, `RETRIEVAL_MIN_SIMILARITY`, `MODEL_TIMEOUT_SECONDS` and so on; see [`app/config/config.py`](app/config/config.py)).
 
-The workspace queues dataset loads, larger uploads, analyses, comparisons and revisions. API clients can also send `background=true` as a form field to Analysis or Compare. A queued request returns `202 Accepted` with a `job_id` and a `Location` header; poll `GET /api/jobs/{job_id}` from the same account for the result and review ID. Job status is kept in the app process for up to 30 minutes after it finishes, so run a single app worker. Saved reports and request counts are stored on disk.
+The workspace queues dataset knowledge-base creation, larger uploads, analyses, comparisons and revisions. API clients can also send `background=true` as a form field to Analysis or Compare. A queued request returns `202 Accepted` with a `job_id` and a `Location` header; poll `GET /api/jobs/{job_id}` from the same account for the result and review ID. Job status is kept in the app process for up to 30 minutes after it finishes, so run a single app worker. Saved reports and request counts are stored on disk.
 
 ## Caching
 

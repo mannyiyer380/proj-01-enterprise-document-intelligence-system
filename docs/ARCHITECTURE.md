@@ -261,7 +261,9 @@ A **session** is shown in the UI as a **knowledge base**: a named set of documen
 | Method | Path | What it does |
 |---|---|---|
 | GET | `/api/health` | Liveness check |
-| GET | `/api/dataset/session` | Find a saved knowledge base that already indexed the current dataset |
+| GET | `/api/dataset/files` | List the files in the server's `documents/` folder without indexing them |
+| POST | `/api/dataset/knowledge-bases?name=…` 🔢 | Create a new knowledge base with that name and index the dataset into it; always **202 + job**. Blank names get 422 |
+| GET | `/api/dataset/session` | Find a saved knowledge base that already indexed the current dataset (API only; the workspace no longer calls it) |
 | GET | `/api/sessions` | List your knowledge bases |
 | POST | `/api/sessions?name=…` | Create an empty knowledge base (default name "My Knowledge Base") |
 | GET | `/api/sessions/{id}` | Its documents and chat history |
@@ -269,7 +271,7 @@ A **session** is shown in the UI as a **knowledge base**: a named set of documen
 | DELETE | `/api/sessions/{id}/documents/{sha256}` | Delete one document: its file, parsed copy and vectors |
 | GET | `/api/sessions/{id}/documents/{sha256}/pages/{page}` | Extracted text of one page, for the cited-page preview |
 | POST | `/api/sessions/{id}/documents` 🔢 | Upload 1–5 files and index them; **202 + job** if the upload is 16 KB or more |
-| POST | `/api/sessions/{id}/dataset` 🔢 | Index the server's `documents/` folder; always **202 + job** |
+| POST | `/api/sessions/{id}/dataset` 🔢 | Index the server's `documents/` folder into an existing knowledge base; always **202 + job** (API only; the workspace uses `/api/dataset/knowledge-bases`) |
 | GET | `/api/jobs/{job_id}` | Status and result of one of your background jobs |
 | POST | `/api/sessions/{id}/chat` 🔢 | Chat in a knowledge base: general reply or document answer (§6) |
 | POST | `/api/sessions/{id}/chat/stream` 🔢 | The same, streamed as Server-Sent Events |
@@ -400,20 +402,22 @@ flowchart LR
 
 Normally embeddings come from the Hugging Face Inference API. If that returns **402 (out of credits)** while the session is still empty, EDIS switches to running the same model locally with `fastembed`. The first run downloads it, so it needs internet. The choice is saved as `embedding_profile` in the session manifest, because **a question must be embedded with the same model as the documents**, or the similarity scores are meaningless. For the same reason, changing the embedding model in config makes old sessions return 409 ("Load the documents in a new session").
 
-### Loading the dataset, and reusing a saved index
+### Loading the dataset into a named knowledge base
 
-Embedding four large reports is slow, so "Load Dataset" first checks whether you've already indexed the exact same files:
+**Load Dataset** no longer indexes anything by itself. It shows you what's in `documents/`, and indexing only starts when you name a knowledge base and click **Create**:
 
 ```mermaid
 flowchart TD
-    A["Click Load Dataset"] --> B["GET /api/dataset/session"]
-    B --> C["Fingerprint the dataset:<br/>SHA-256 of every file + chunk settings + limits"]
-    C --> D{"One of your sessions has the same<br/>fingerprint AND a complete Chroma index?"}
-    D -- yes --> E["Reopen that session: no re-embedding"]
-    D -- no --> F["POST /api/sessions → POST /dataset<br/>parse + index everything"]
+    A["Click Load Dataset"] --> B["GET /api/dataset/files<br/>list files only: no parsing, no embeddings"]
+    B --> C["Sidebar shows the file list<br/>(Clear to cancel)"]
+    C --> D["Type a name, click Create"]
+    D --> E["POST /api/dataset/knowledge-bases?name=…<br/>202 + job"]
+    E --> F["Background job: create the session,<br/>then parse + index every dataset file"]
+    F -- fails --> G["Delete the half-made session<br/>(index + stored files)"]
+    F -- succeeds --> H["Job result includes session_id;<br/>the UI switches to the new knowledge base"]
 ```
 
-Changing any file in `documents/`, or `CHUNK_SIZE` / `CHUNK_OVERLAP`, changes the fingerprint and triggers a fresh index. Files that can't be read are skipped, listed in the response, and logged as `dataset_file_skipped`. Dataset loads always run as a background job (§4).
+Each **Create** makes a brand-new knowledge base, so the dataset is embedded again even if you indexed it before. The older "reuse a saved index" path is still in the API: `GET /api/dataset/session` fingerprints the dataset (SHA-256 of every file + chunk settings + limits) and returns one of your sessions with the same fingerprint and a complete Chroma index. The workspace doesn't call it any more. Files that can't be read are skipped, listed in the result, and logged as `dataset_file_skipped`. If deleting the half-made session fails, EDIS logs `failed_dataset_cleanup` and falls back to removing just its stored files. Dataset indexing always runs as a background job (§4).
 
 ---
 
@@ -847,7 +851,7 @@ The suite uses `pytest` with **mocked model responses**, so it needs no API keys
 |---|---|
 | `test_document_chat_graph.py` | Rewrite-retry, routing of greetings/typos/weather without RAG, the one-retry router guardrail, only valid `source_ids` returned, unsupported answers have no sources, general-chat memory survives a restart and is per user, document and general conversations stay separate, Chat History listing and reopening, streamed answers keep their citations, only the same conversation is serialized, the manifest re-check before saving |
 | `test_document_analysis_compare_graphs.py` | Custom instructions reach the model and get separate cache entries, per-user instruction defaults, reviews are owned and independent of cached results, Request changes regenerates from the saved note and original files, saved reports survive a restart and are searchable per owner, old review records stay readable, shifted PDF pages align with additions/removals, long analysis splits and merges in order, short vs long text comparison modes |
-| `test_api_security.py` | Login/logout and the cross-origin block, ownership hiding other users' data, knowledge bases listed only for their owner, owner-scoped report downloads and page previews, JWT mode, upload validation, per-account rate and daily limits, the login-attempt limit, the streaming endpoint, background jobs owned and limited per user |
+| `test_api_security.py` | Login/logout and the cross-origin block, ownership hiding other users' data, knowledge bases listed only for their owner, owner-scoped report downloads and page previews, JWT mode, upload validation, per-account rate and daily limits, the login-attempt limit, the streaming endpoint, background jobs owned and limited per user, Load Dataset listing files without indexing them until a named knowledge base is created |
 | `test_ingestion_recovery.py` | A failed first upload isn't published and can rebuild with new embeddings, a failed later upload leaves the index searchable, dataset reuse, session and single-document deletion clean up everything, the retrieval floor and re-rank |
 | `test_report_export.py` | PDF and Word export for analysis and comparison reports |
 | `test_documentation_page.py` | `/docs` renders the README with a table of contents, `/api-reference` keeps Swagger, and script tags and `javascript:` links are stripped |
@@ -927,7 +931,7 @@ The image installs `libgomp1` (needed by fastembed's ONNX runtime on slim images
 | Custom instructions, reports with PDF/Word export, human review with revisions, result caching | Implemented |
 | Background jobs, request limits, retrieval floor and re-rank | Implemented |
 | Structured logs, error diagnostics, provider-neutral errors, optional LangSmith tracing | Implemented |
-| Automated tests and CI | 66 tests passing locally; CI adds a dependency audit, Bandit and a Docker build |
+| Automated tests and CI | 67 tests passing locally; CI adds a dependency audit, Bandit and a Docker build |
 | Offline chat evaluation | Implemented (seven cases) |
 | Docker | Built by CI; not yet run as a container |
 | Cloud deployment (AWS ECS) | Not started |
