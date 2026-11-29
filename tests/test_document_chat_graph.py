@@ -1,4 +1,6 @@
 import json
+from concurrent.futures import ThreadPoolExecutor
+from threading import Event
 from unittest.mock import call, patch
 
 import pytest
@@ -69,6 +71,55 @@ def test_empty_results_and_small_talk_use_existing_answers(session):
     assert search.call_args_list == [call(session_id, "owner", question, k=4)]
     direct.assert_called_once_with("Hello")
     assert greeting.answer_kind == "general"
+
+
+def test_general_chat_stream_emits_answer_deltas_and_persists_result(session):
+    portal, _ = session
+    conversation_id = "d" * 32
+
+    def chunks(_):
+        yield '{"intent":"general","answer":"Hel'
+        yield 'lo!"}'
+
+    portal.document_chat.models._model = RunnableLambda(chunks)
+    events = list(portal.direct_chat_stream(
+        AskRequest(question="Tell me a joke", conversation_id=conversation_id), "owner",
+    ))
+
+    assert [event["text"] for event in events if event["type"] == "delta"] == ["Hel", "lo!"]
+    assert events[-1]["response"]["answer"] == "Hello!"
+    assert portal.general_chat_history("owner", conversation_id)[-1]["content"] == "Hello!"
+
+
+def test_document_chat_stream_preserves_citations_for_preview(session):
+    portal, session_id = session
+    conversation_id = "e" * 32
+    document_hash = "f" * 64
+
+    def chunks(prompt):
+        system = prompt.to_messages()[0].content
+        if "Decide whether" in system:
+            yield '{"intent":"document","answer":null}'
+        else:
+            yield '{"answer":"Renewal'
+            yield ' is twelve months.","source_ids":[1]}'
+
+    portal.document_chat.models._model = RunnableLambda(chunks)
+    hits = [{
+        "document": "policy.pdf", "page": 2, "score": 0.9,
+        "text": "The renewal period is twelve months.", "sha256": document_hash,
+    }]
+    with patch.object(portal.index, "search", return_value=hits):
+        events = list(portal.chat_stream(
+            session_id, "owner",
+            AskRequest(question="What is the renewal period?", conversation_id=conversation_id),
+        ))
+
+    assert "".join(event["text"] for event in events if event["type"] == "delta") == "Renewal is twelve months."
+    source = events[-1]["response"]["sources"][0]
+    assert source["document"] == "policy.pdf"
+    assert source["page"] == 2
+    assert source["sha256"] == document_hash
 
 
 def test_missing_documents_error_leaves_history_empty(session):
@@ -249,6 +300,11 @@ def test_general_chat_memory_survives_restart_and_is_isolated(tmp_path):
         history = client.get(history_url, headers=owner)
         assert history.headers["Cache-Control"] == "no-store"
         assert [turn["content"] for turn in history.json()["history"]] == ["Remember the name Nila", "OK"]
+        listed = client.get("/api/conversations", headers=owner)
+        assert listed.headers["Cache-Control"] == "no-store"
+        assert listed.json()["conversations"][0]["title"] == "Remember the name Nila"
+        reopened = client.get(f"/api/conversations/{conversation}", headers=owner)
+        assert [turn["content"] for turn in reopened.json()["history"]] == ["Remember the name Nila", "OK"]
         assert client.get(history_url, headers=other).json() == {"history": []}
         assert client.get("/api/chat/history/invalid", headers=owner).status_code == 400
         for conversation_id in (conversation, fresh_conversation):
@@ -259,6 +315,30 @@ def test_general_chat_memory_survives_restart_and_is_isolated(tmp_path):
         assert [turn["content"] for turn in reply.call_args_list[0].kwargs["history"]] == ["Remember the name Nila", "OK"]
         assert reply.call_args_list[1].kwargs["history"] == []
         assert len(client.get(history_url, headers=owner).json()["history"]) == 4
+
+
+def test_conversation_history_can_be_listed_and_reopened(session):
+    portal, session_id = session
+    first_id, second_id = "a" * 32, "b" * 32
+    with patch.object(portal.document_chat, "general_reply", return_value="OK"):
+        portal.direct_chat(AskRequest(question="First general question", conversation_id=first_id), "owner")
+        portal.direct_chat(AskRequest(question="Second general question", conversation_id=second_id), "owner")
+    portal.warehouse.write_json(portal.warehouse.path(session_id) / "history.json", [
+        {"role": "user", "content": "Document question", "conversation_id": first_id},
+        {"role": "assistant", "content": "Document reply", "conversation_id": first_id},
+    ])
+
+    assert portal.list_conversations("owner") == [
+        {"conversation_id": second_id, "title": "Second general question", "message_count": 2},
+        {"conversation_id": first_id, "title": "First general question", "message_count": 2},
+    ]
+    assert portal.list_conversations("owner", session_id) == [
+        {"conversation_id": first_id, "title": "Document question", "message_count": 2},
+    ]
+    assert portal.get_conversation("owner", first_id, session_id)[0]["content"] == "Document question"
+    with pytest.raises(HTTPException) as error:
+        portal.list_conversations("another-user", session_id)
+    assert error.value.status_code == 404
 
 
 def test_document_conversations_stay_separate_from_general_memory(session):
@@ -277,3 +357,62 @@ def test_document_conversations_stay_separate_from_general_memory(session):
     with pytest.raises(HTTPException) as error:
         portal.session_detail(session_id, "another-user")
     assert error.value.status_code == 404
+
+
+@pytest.mark.parametrize("scope", ["document", "general"])
+def test_concurrent_chats_serialize_only_the_same_conversation(session, scope):
+    portal, session_id = session
+    first_id, other_id = "a" * 32, "b" * 32
+    model_started, release_model, followup_started = Event(), Event(), Event()
+    contexts = {}
+
+    def reply(question, history, documents):
+        contexts[question] = [turn["content"] for turn in history]
+        if question == "First message":
+            model_started.set()
+            assert release_model.wait(5)
+        if question == "Second message":
+            followup_started.set()
+        return f"Reply to {question}"
+
+    def chat(question, conversation_id):
+        request = AskRequest(question=question, conversation_id=conversation_id)
+        if scope == "general":
+            return portal.direct_chat(request, "owner")
+        return portal.chat(session_id, "owner", request)
+
+    with patch.object(portal.document_chat, "general_reply", side_effect=reply), ThreadPoolExecutor(3) as pool:
+        first = pool.submit(chat, "First message", first_id)
+        try:
+            assert model_started.wait(5)
+            followup = pool.submit(chat, "Second message", first_id)
+            other = pool.submit(chat, "Another conversation", other_id)
+            assert other.result(5).answer == "Reply to Another conversation"
+            assert not followup_started.is_set()
+        finally:
+            release_model.set()
+        assert first.result(5).answer == "Reply to First message"
+        assert followup.result(5).answer == "Reply to Second message"
+
+    assert contexts["Second message"] == ["First message", "Reply to First message"]
+    assert contexts["Another conversation"] == []
+    if scope == "general":
+        assert len(portal.general_chat_history("owner", other_id)) == 2
+    else:
+        assert len(portal.session_detail(session_id, "owner")["history"]) == 6
+
+
+def test_document_chat_rechecks_manifest_before_saving_reply(session):
+    portal, session_id = session
+
+    def reply(*_):
+        manifest = portal.warehouse.owned(session_id, "owner")
+        manifest["documents"].append({"name": "updated.txt", "sha256": "test", "pages": 1, "chunks": 1})
+        portal.warehouse.save_manifest(manifest)
+        return "A reply using the old context."
+
+    with patch.object(portal.document_chat, "general_reply", side_effect=reply):
+        with pytest.raises(HTTPException, match="knowledge base changed") as error:
+            portal.chat(session_id, "owner", AskRequest(question="Check the document."))
+    assert error.value.status_code == 409
+    assert portal.session_detail(session_id, "owner")["history"] == []
