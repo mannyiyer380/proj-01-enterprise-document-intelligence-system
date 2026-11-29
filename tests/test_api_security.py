@@ -22,7 +22,7 @@ PASSWORD = "example test passphrase"
 
 @pytest.fixture
 def build_app(tmp_path, monkeypatch):
-    settings = Settings(storage_dir=tmp_path, groq_api_key="test", huggingface_token="test")
+    settings = Settings(storage_dir=tmp_path, openai_api_key="test", huggingface_token="test")
     monkeypatch.setattr(Settings, "from_env", classmethod(lambda cls: settings))
     main = importlib.import_module("app.main")
     monkeypatch.setattr(main, "DocumentIntelligenceLogger", lambda: DocumentIntelligenceLogger(tmp_path / "logs"))
