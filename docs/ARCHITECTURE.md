@@ -2,7 +2,7 @@
 
 > **Living document.** It describes only code that exists in this repo today. When the code changes, update the matching section (see [§15](#15-current-status-and-keeping-this-doc-current)).
 >
-> **Last updated:** 2026-11-28 (matches branch `sync-project-01` at commit `3c0e3f6`)
+> **Last updated:** 2026-11-29 (matches branch `sync-project-01` at commit `3753167`)
 
 **How to read this.** If you're new to these ideas, read §1 and §2, look at the diagrams, and use the [glossary](#16-glossary) as you go. If you're an experienced engineer, skip to §3 for the file map and §5–§9 for the details. Each section links to the code it describes.
 
@@ -16,7 +16,7 @@
 6. [Chat: routing and document answers](#6-chat-routing-and-document-answers)
 7. [Document analysis](#7-document-analysis)
 8. [Document comparison](#8-document-comparison)
-9. [Custom instructions, human review and caching](#9-custom-instructions-human-review-and-caching)
+9. [Custom instructions, reports, human review and caching](#9-custom-instructions-reports-human-review-and-caching)
 10. [Accounts, sessions and storage](#10-accounts-sessions-and-storage)
 11. [Configuration and model providers](#11-configuration-and-model-providers)
 12. [Logging, tracing and error handling](#12-logging-tracing-and-error-handling)
@@ -35,11 +35,11 @@ It does three jobs:
 
 | Feature | You give it | You get back |
 |---|---|---|
-| **Chat with documents** | A question about the documents loaded into your session | An answer, plus the source passages the model actually cited (document, page, relevance score) |
+| **Chat with documents** | A question about the documents in one of your knowledge bases | An answer streamed word by word, plus the source passages the model actually cited (document, page, relevance score), each with a page preview |
 | **Analyze a document** | One file, plus optional instructions | Title, summary, keywords, language and page count |
 | **Compare two documents** | A reference file and an updated file, plus optional instructions | What changed, page by page or section by section |
 
-Analysis and comparison results can be **approved or sent back with a note** (human review, §9), and repeated requests are served from a **cache** (§9).
+Every analysis and comparison is **saved as a report** you can reopen and download as PDF or Word. A report can be **approved, or sent back with a note that regenerates it** (human review, §9), and repeated requests are served from a **cache** (§9). Slow work runs as **background jobs**, and every account has **request limits** (§4).
 
 The sample dataset in [`documents/`](../documents) holds four Indian financial and regulatory documents: the RBI KYC Directions, an IRDAI life insurance master circular, and the HDFC Life and LIC annual reports. These are the kind of long, dense documents a compliance or finance team has to answer questions about.
 
@@ -58,7 +58,8 @@ Think of EDIS as a research librarian in a private reading room.
 | They answer from only those cards and list which cards they used | The LLM returns an answer plus the IDs of the chunks that support it | Grounded generation |
 | Writing a book report | Summary and metadata for one file | Analysis |
 | Laying two editions side by side and noting changes | Page-by-page or section-by-section diff in plain English | Comparison |
-| A supervisor signs off the report or sends it back | Approve or Request changes | Human-in-the-loop review |
+| A supervisor signs off the report, or sends it back and gets a rewrite | Approve, or Request changes to regenerate | Human-in-the-loop review |
+| Finished reports go into a filing cabinet you can search | My Reports, with PDF and Word downloads | Report storage and export |
 
 Retrieval followed by generation is called **RAG (Retrieval-Augmented Generation)**. Its key benefit: the model answers from *your* documents rather than from memory, and can show its sources.
 
@@ -79,9 +80,12 @@ flowchart TB
     subgraph Server["FastAPI server (app/main.py)"]
         MW["Middleware<br/>request ID, same-origin check,<br/>logging, error handlers"]
         AUTH["Auth<br/>app/security.py<br/>app/api/auth_routes.py"]
+        LIM["RequestLimits<br/>per-account and per-IP budgets"]
         ROUTES["API routes<br/>app/api/routes.py"]
+        JOBS["BackgroundJobs<br/>2 worker threads"]
         PORTAL["PortalService<br/>app/services/document_workflows.py<br/>(the orchestrator)"]
-        CACHE["DocumentResultCache<br/>+ ResultReviewStore"]
+        CONV["ConversationService<br/>app/services/conversations.py<br/>chat + streaming + history"]
+        CACHE["DocumentResultCache<br/>+ ResultReviewStore (reports)"]
 
         subgraph AI["AI modules (app/ai_module/)"]
             ING["document_ingestion.py<br/>parse, validate, chunk, embedders"]
@@ -98,9 +102,9 @@ flowchart TB
     end
 
     subgraph Disk["Local disk (output/, logs/)"]
-        SQL[("accounts.sqlite3")]
-        SESS[("sessions/{id}/<br/>manifest, history, files")]
-        USR[("general_chat/, instruction_defaults/,<br/>result_reviews/")]
+        SQL[("accounts.sqlite3<br/>request_limits.sqlite3")]
+        SESS[("sessions/{id}/<br/>manifest, history, files, parsed/")]
+        USR[("general_chat/, instruction_defaults/,<br/>result_reviews/ (reports)")]
         CHROMA[("chroma/<br/>vector index")]
         LOGS[("logs/*.jsonl")]
     end
@@ -111,10 +115,13 @@ flowchart TB
         LS["LangSmith<br/>(only if enabled)"]
     end
 
-    UI -- "HTTP + cookie" --> MW --> AUTH --> ROUTES --> PORTAL
-    ROUTES --> CACHE
+    UI -- "HTTP + cookie,<br/>SSE for chat" --> MW --> AUTH --> LIM --> ROUTES --> PORTAL
+    ROUTES -- "slow work" --> JOBS --> PORTAL
+    LIM --- SQL
     AUTH --- SQL
-    PORTAL --> ING & RET & CHAT & CG & ANA & CMP
+    PORTAL --> CONV --> CHAT & CG & RET
+    PORTAL --> CACHE
+    PORTAL --> ING & RET & ANA & CMP
     CG --> CHAT & RET
     CMP --> ANA
     CHAT & ANA & CMP --> PM
@@ -129,11 +136,12 @@ flowchart TB
 ```
 
 **Reading the diagram:**
-- **Layers.** A request passes through middleware, then authentication, then a route, then `PortalService`, which calls the AI modules.
-- **`PortalService` is the conductor.** It doesn't do AI work itself; it decides which module runs in what order, and holds the locks that keep stored files consistent.
-- **Routes own caching and review records.** Before running analysis or comparison, the route asks the cache; after it, the route creates a review record.
+- **Layers.** A request passes through middleware, then authentication, then a request-limit check, then a route, then `PortalService`, which calls the AI modules.
+- **`PortalService` is the conductor.** It doesn't do AI work itself; it decides which module runs in what order. Chat is delegated to `ConversationService`, and analysis and comparison go through the cache and then save a report.
+- **Slow work goes to a background queue.** Large uploads, dataset loads, analyses and comparisons return `202 Accepted` with a job ID; two worker threads run them and the browser polls for the result.
+- **Chat streams.** The streaming endpoints send Server-Sent Events, so the answer appears as the model writes it.
 - **Two kinds of AI calls.** *Embedding* calls (turning text into vectors) go to Hugging Face or Google. *Generation* calls (routing, answers, summaries, comparisons) go to the LLM.
-- **Everything persistent is on local disk.** There's no separate database server; SQLite, ChromaDB and the JSON stores are all files. The result cache is in memory only.
+- **Everything persistent is on local disk.** There's no separate database server; SQLite, ChromaDB and the JSON stores are all files. The result cache and job status are in memory only.
 
 ---
 
@@ -145,13 +153,19 @@ proj-01-enterprise-document-intelligence-system/
 │   ├── main.py                    # Builds the FastAPI app: middleware, error handlers, page routes
 │   ├── security.py                # Who is the caller? (auth modes) + 32-hex ID validation
 │   ├── api/
-│   │   ├── routes.py              # /api/* endpoints: sessions, upload, chat, analyze, compare, instructions, reviews
+│   │   ├── routes.py              # /api/* endpoints: knowledge bases, upload, jobs, chat (+stream), conversations,
+│   │   │                          #   analyze, compare, instructions, reviews, reports
 │   │   └── auth_routes.py         # /api/auth/*: signup, login, logout, session
 │   ├── services/
-│   │   ├── document_workflows.py  # PortalService: orchestrates every feature, saves chat history
-│   │   ├── session_storage.py     # Session folders, general-chat history, instruction defaults, atomic JSON writes
+│   │   ├── document_workflows.py  # PortalService: wires every service, runs analyze/compare + revisions
+│   │   ├── conversations.py       # ConversationService: routing, document chat, streaming, chat history
+│   │   ├── background_jobs.py     # Bounded per-user job queue (2 worker threads)
+│   │   ├── request_limits.py      # SQLite request budgets: per account, and login attempts per IP
+│   │   ├── session_storage.py     # Knowledge-base folders, general-chat history, per-key locks, atomic JSON writes
+│   │   ├── instruction_defaults.py # Saved default instructions per user and workflow
 │   │   ├── document_result_cache.py # In-memory TTL cache for analysis / compare results
-│   │   ├── result_reviews.py      # Approve / Request-changes records per result
+│   │   ├── result_reviews.py      # Saved reports: result, source files, review status, revision links
+│   │   ├── report_export.py       # Report download as PDF (reportlab) or Word (python-docx)
 │   │   └── accounts.py            # SQLite accounts, password hashing, login tokens
 │   ├── ai_module/
 │   │   ├── document_ingestion.py  # File parsing, validation, chunking, embedding clients
@@ -168,15 +182,17 @@ proj-01-enterprise-document-intelligence-system/
 │   │   ├── model_provider.py      # Builds the chat model for the chosen provider
 │   │   ├── custom_logger.py       # Structured JSON logging to console + file
 │   │   ├── custom_exception.py    # DocumentIntelligenceError: safe diagnostics for logs
+│   │   ├── provider_errors.py     # Maps OpenAI / Groq / Gemini SDK errors to safe HTTP failures
 │   │   └── langsmith_tracing.py   # Opt-in LangSmith traces with hidden inputs/outputs
-│   └── ui/                        # Static front end: index, workspace, account pages + JS/CSS
+│   └── ui/                        # Static front end: index, workspace, account and docs pages + JS/CSS
 ├── tests/                         # Pytest suite with mocked models (§13)
-├── .github/workflows/ci.yml       # CI: flake8 + pytest on every push and pull request
+├── .github/workflows/ci.yml       # CI: lint + tests, dependency audit + Bandit, Docker build
+├── requirements.txt               # Runtime dependencies
+├── requirements-dev.txt           # Runtime + flake8, pytest, pip-audit, bandit
 ├── documents/                     # Sample dataset used by "Load Dataset"
 ├── data_downloading_script/       # Document downloader + Streamlit front end
 ├── docs/ARCHITECTURE.md           # This file
-├── requirements.txt
-├── Dockerfile, .dockerignore      # Container build (not yet tested)
+├── Dockerfile, .dockerignore      # Container build (built by CI; not yet run)
 ├── .env.example                   # Template for your .env
 └── README.md
 ```
@@ -186,15 +202,16 @@ proj-01-enterprise-document-intelligence-system/
 | Path | What's in it |
 |---|---|
 | `output/storage/accounts.sqlite3` | User accounts and login sessions |
-| `output/storage/sessions/<session-id>/` | `manifest.json`, `history.json`, and the uploaded files (named by their SHA-256 hash) |
+| `output/storage/request_limits.sqlite3` | Request counters for the per-minute, per-day and login limits |
+| `output/storage/sessions/<session-id>/` | `manifest.json` (including the knowledge base's name), `history.json`, and the uploaded files (named by their SHA-256 hash) |
+| `output/storage/sessions/<session-id>/parsed/` | One JSON copy per parsed document (pages and chunks), used for the cited-page preview |
 | `output/storage/chroma/` | The ChromaDB vector index (one collection per session) |
 | `output/storage/general_chat/<owner-hash>.json` | General-chat history (no documents), last 40 turns per user |
 | `output/storage/instruction_defaults/<owner-hash>.json` | Each user's saved default instructions for analysis and compare |
-| `output/storage/result_reviews/<review-id>.json` | One review record per analysis or compare result |
-| `output/<session-timestamp>/` | A JSON snapshot of each parsed document: pages, chunks and settings used (for inspection and debugging) |
+| `output/storage/result_reviews/<owner-hash>/<review-id>.json` | One saved report per analysis or compare result: the result, source files and review |
 | `logs/edis_*.jsonl` | Structured logs; the 10 newest files are kept |
 
-`<owner-hash>` is the SHA-256 of the user's ID, so file names never contain usernames.
+`<owner-hash>` is the SHA-256 of the user's ID, so file names never contain usernames. Parsed copies used to be written to `output/<session-timestamp>/`; any old copies that belong to a session are removed when it's deleted.
 
 ---
 
@@ -218,6 +235,7 @@ sequenceDiagram
     M->>A: Resolve the caller
     A-->>M: owner id, or 401 "Sign in"
     M->>R: chat(session_id, question, owner)
+    R->>R: Request-limit check (30/min, 100/day per account)
     R->>R: Validate session ID format (32 hex chars)
     R->>L: operation_started (+ LangSmith span if enabled)
     R->>P: portal.chat(...)
@@ -230,7 +248,7 @@ sequenceDiagram
 
 **What the middleware adds to every request** ([`main.py`](../app/main.py)):
 - A **request ID** (12 hex characters) on every log line and in the `X-Request-ID` response header, so one request can be traced across the logs and LangSmith.
-- A **same-origin check**: with built-in accounts enabled, a `POST` or `DELETE` whose `Origin` header doesn't match the server is rejected with 403. This blocks other websites from acting with your cookie (CSRF).
+- A **same-origin check**: with built-in accounts enabled, a `POST`, `PUT` or `DELETE` whose `Origin` header doesn't match the server is rejected with 403. This blocks other websites from acting with your cookie (CSRF).
 - **Safety headers**: `X-Content-Type-Options: nosniff` everywhere, `Cache-Control: no-store` on auth endpoints and on responses that contain user data.
 - A **catch-all**: any unexpected error becomes a plain `500 Internal server error` with the request ID. Internal details go only to the logs (§12).
 
@@ -238,28 +256,82 @@ sequenceDiagram
 
 | Method | Path | What it does |
 |---|---|---|
+A **session** is shown in the UI as a **knowledge base**: a named set of documents with its own index and chats.
+
+| Method | Path | What it does |
+|---|---|---|
 | GET | `/api/health` | Liveness check |
-| GET | `/api/dataset/session` | Find a saved session that already indexed the current dataset |
-| POST | `/api/sessions` | Create an empty session |
-| GET | `/api/sessions/{id}` | Session documents and chat history |
-| DELETE | `/api/sessions/{id}` | Delete the session's files and vector index |
-| POST | `/api/sessions/{id}/documents` | Upload 1–5 files and index them |
-| POST | `/api/sessions/{id}/dataset` | Index the server's `documents/` folder |
-| POST | `/api/sessions/{id}/chat` | Chat in a session: general reply or document answer (§6) |
-| POST | `/api/chat` | General chat with no documents; a document question returns 409 |
+| GET | `/api/dataset/session` | Find a saved knowledge base that already indexed the current dataset |
+| GET | `/api/sessions` | List your knowledge bases |
+| POST | `/api/sessions?name=…` | Create an empty knowledge base (default name "My Knowledge Base") |
+| GET | `/api/sessions/{id}` | Its documents and chat history |
+| DELETE | `/api/sessions/{id}` | Delete it: files, parsed copies and vector index |
+| DELETE | `/api/sessions/{id}/documents/{sha256}` | Delete one document: its file, parsed copy and vectors |
+| GET | `/api/sessions/{id}/documents/{sha256}/pages/{page}` | Extracted text of one page, for the cited-page preview |
+| POST | `/api/sessions/{id}/documents` 🔢 | Upload 1–5 files and index them; **202 + job** if the upload is 16 KB or more |
+| POST | `/api/sessions/{id}/dataset` 🔢 | Index the server's `documents/` folder; always **202 + job** |
+| GET | `/api/jobs/{job_id}` | Status and result of one of your background jobs |
+| POST | `/api/sessions/{id}/chat` 🔢 | Chat in a knowledge base: general reply or document answer (§6) |
+| POST | `/api/sessions/{id}/chat/stream` 🔢 | The same, streamed as Server-Sent Events |
+| POST | `/api/chat` 🔢, `/api/chat/stream` 🔢 | General chat with no documents; a document question returns 409 |
 | GET | `/api/chat/history/{conversation_id}` | Saved general-chat turns for one conversation |
-| POST | `/api/analyze` | Analyze one file; form field `custom_instructions` optional. Returns `X-Review-ID` header |
-| POST | `/api/compare` | Compare two files; form field `custom_instructions` optional. Returns `X-Review-ID` header |
+| GET | `/api/conversations?session_id=…` | Chat History: your conversations, newest first, titled by their first question |
+| GET | `/api/conversations/{conversation_id}` | One conversation's turns |
+| POST | `/api/analyze` 🔢 | Analyze one file. Form fields: `custom_instructions`, `revision_of`, `background`. **202 + job** if the file is 16 KB or more or `background=true`; otherwise the result plus an `X-Review-ID` header |
+| POST | `/api/compare` 🔢 | Compare two files; same form fields and job rule as analyze |
 | GET | `/api/instructions` | Your saved default instructions for `analysis` and `compare` |
 | PUT | `/api/instructions/{workflow}` | Save (or clear, with an empty string) a default for one workflow |
 | GET | `/api/reviews/{review_id}` | Read a result's review status and note |
 | PUT | `/api/reviews/{review_id}` | Approve, or request changes (a note is required) |
-| POST | `/api/auth/signup`, `/login`, `/logout` | Account management (form fields, sets a cookie) |
+| GET | `/api/reports?q=…&workflow=…&offset=…&limit=…` | My Reports: search by filename, filter by `analysis` or `compare`, paginate (20 per page by default, 50 maximum) |
+| GET | `/api/reports/{review_id}` | One saved report, without calling the model |
+| GET | `/api/reports/{review_id}/download?format=pdf\|docx` | Download a report |
+| POST | `/api/auth/signup`, `/login` 🔐, `/logout` | Account management (form fields, sets a cookie) |
 | GET | `/api/auth/session` | Is the browser signed in? |
 
-Page routes: `/` (landing page), `/workspace` (redirects to `/login` if you're not signed in), `/login` and `/signup`. Interactive API docs are at `/docs`.
+🔢 counts toward the per-account request limits. 🔐 counts toward the per-IP login-attempt limit.
 
-Upload, dataset, analyze and compare are `async` routes, and their slow work (parsing, embedding, LLM calls) runs in a **thread pool** (`run_in_threadpool`), so one long request doesn't freeze the server for everyone else. The chat routes are plain functions, which FastAPI also runs in its thread pool.
+Page routes: `/` (landing page), `/workspace` (redirects to `/login` if you're not signed in), `/login`, `/signup`, `/docs` (this project's README rendered as a page, with a table of contents) and `/api-reference` (interactive Swagger API docs). The README is converted with `Markdown` and cleaned with `bleach`, so script tags and `javascript:` links can't reach the page.
+
+Slow work (parsing, embedding, LLM calls) runs either in a background job or in FastAPI's **thread pool** (`run_in_threadpool`), so one long request doesn't freeze the server for everyone else.
+
+### Background jobs ([`background_jobs.py`](../app/services/background_jobs.py))
+
+```mermaid
+sequenceDiagram
+    participant B as Browser
+    participant R as Route
+    participant J as BackgroundJobs
+    participant W as Worker thread
+    B->>R: POST /api/analyze (file ≥ 16 KB)
+    R->>J: submit(owner, size, work)
+    J-->>R: job_id (or 429 if the queue is full)
+    R-->>B: 202 {job_id, status: queued} + Location header
+    J->>W: run work()
+    loop until succeeded or failed
+        B->>R: GET /api/jobs/{job_id}
+        R-->>B: queued / running / succeeded + result / failed + detail
+    end
+```
+
+| Rule | Value |
+|---|---|
+| Worker threads | 2, shared by all users |
+| Active or waiting jobs | 2 per user, 8 in total, and 96 MB of queued file data in total; beyond that, 429 |
+| Status retention | 30 minutes after a job finishes (at most 128 finished jobs kept) |
+| Ownership | Another user's job ID returns 404 |
+| Failures | Turned into the same safe messages as a normal request (§12), then stored as the job's `detail` and `status_code` |
+
+Job status lives in the app's memory, so a restart loses it and the app must run as **a single worker process**. Reports from finished jobs are saved to disk as usual.
+
+### Request limits ([`request_limits.py`](../app/services/request_limits.py))
+
+| Who | Limit | Message |
+|---|---|---|
+| Each account (🔢 routes) | 30 per minute and 100 per UTC day | 429 "Request rate limit reached" / "Daily request quota reached" |
+| Each client IP (login, signup) | 10 per minute | 429 "Too many sign-in or signup attempts" |
+
+Counters are kept in `request_limits.sqlite3`, in fixed windows that line up with the clock (for example, each calendar minute). The subject is stored as a SHA-256 hash, and each 429 carries a `Retry-After` header with the seconds until the window resets. Because counts are in SQLite, they survive a restart.
 
 ---
 
@@ -281,13 +353,13 @@ flowchart TD
     H --> DUP{"Already in<br/>this session?"}
     DUP -- yes --> SKIP["Skip (counted as duplicate)"]
     DUP -- no --> CH["chunk_pages<br/>1,600 chars, 100 overlap, per page"]
-    CH --> SNAP["Save parsed JSON snapshot<br/>output/{timestamp}/"]
-    SNAP --> E["Embed all new chunks<br/>(Hugging Face, batches of 32)"]
+    CH --> E["Embed all new chunks<br/>(Hugging Face, batches of 32)"]
     E -- "HTTP 402: out of credits<br/>AND session is empty" --> LOC["Local fastembed<br/>same model, on this machine"]
     E --> ST
     LOC --> ST["Save original file bytes<br/>sessions/{id}/{sha256}.ext"]
-    ST --> CR["Upsert into Chroma collection<br/>session-{id} (cosine)"]
-    CR --> MAN["Update manifest.json<br/>documents, embedding_profile"]
+    ST --> CR["Write vectors to Chroma collection<br/>session-{id} (cosine)<br/>(first ingestion: rebuild from empty)"]
+    CR --> SNAP["Save parsed copy<br/>sessions/{id}/parsed/"]
+    SNAP --> MAN["Update manifest.json last:<br/>documents, embedding_profile"]
 ```
 
 ### Step by step
@@ -298,15 +370,23 @@ flowchart TD
 
    | Limit | Upload / compare | Analyze | Dataset |
    |---|---|---|---|
-   | File size | 15 MB | 50 MB | 50 MB |
-   | PDF pages | 100 | 1,000 | 1,000 |
-   | Extracted characters | 500,000 | 5,000,000 | 5,000,000 |
+   | File size | 15 MB | 15 MB | 50 MB |
+   | PDF pages | 100 | 150 | 1,000 |
+   | Extracted characters | 500,000 | 500,000 | 5,000,000 |
    | Files | 5 per request | 1 | 100 total |
+
+   PDF parsing is serialized with a lock (`PDF_PARSE_LOCK`), because PyMuPDF isn't safe to call from several threads at once and background jobs now parse in parallel with requests.
 
 4. **Deduplicate.** Each file is identified by the SHA-256 hash of its bytes. Uploading the same file twice to one session skips it.
 5. **Chunk** ([`chunk_pages`](../app/ai_module/document_ingestion.py)). The text is split into ~1,600-character pieces with 100 characters of overlap, so a sentence cut at a boundary still appears whole in one of the two neighbouring chunks. The splitter prefers to break at a space, and **chunks never cross a page**, which keeps citations accurate. Each chunk's ID is `<file hash>:<page>:<position>`.
 6. **Embed.** Each chunk becomes a vector using `BAAI/bge-small-en-v1.5`. If the provider returns a different number of vectors than chunks, the upload fails with 502 rather than storing a mismatched index.
-7. **Store.** Vectors, text and metadata (`document`, `page`, `sha256`) go into a ChromaDB collection named `session-<id>`, using cosine distance.
+7. **Store.** Vectors, text and metadata (`document`, `page`, `sha256`) go into a ChromaDB collection named `session-<id>`, using cosine distance. A parsed copy of each document goes in `sessions/<id>/parsed/`, for page previews.
+8. **Publish last.** The manifest is updated only after the vectors and files are written, so a failed upload never makes half-indexed documents searchable, and retrying is safe. If the *first* upload to a session fails part-way, the next attempt deletes and rebuilds the collection, so leftover vectors from a different embedding model can't mix in.
+
+### Removing a document, and previewing a page
+
+- **Delete one document** (`DELETE /api/sessions/{id}/documents/{sha256}`): removes its vectors from Chroma, its stored file and its parsed copy, and drops it from the manifest. Other documents stay searchable.
+- **Page preview** (`GET …/documents/{sha256}/pages/{page}`): reads the parsed copy after checking ownership, that the document is in the manifest, that the copy's hash matches, and that no path is a symlink. The UI uses it to show a cited page with the excerpt highlighted.
 
 ### The embedding fallback
 
@@ -333,7 +413,7 @@ flowchart TD
     D -- no --> F["POST /api/sessions → POST /dataset<br/>parse + index everything"]
 ```
 
-Changing any file in `documents/`, or `CHUNK_SIZE` / `CHUNK_OVERLAP`, changes the fingerprint and triggers a fresh index. Files that can't be read are skipped, listed in the response, and logged as `dataset_file_skipped`.
+Changing any file in `documents/`, or `CHUNK_SIZE` / `CHUNK_OVERLAP`, changes the fingerprint and triggers a fresh index. Files that can't be read are skipped, listed in the response, and logged as `dataset_file_skipped`. Dataset loads always run as a background job (§4).
 
 ---
 
@@ -369,20 +449,42 @@ flowchart TD
 ```mermaid
 flowchart LR
     S((START)) --> RW["rewrite_query<br/>standalone query from history<br/>(skipped if no history)"]
-    RW --> RE["retrieve<br/>top_k nearest chunks<br/>(this session only)"]
+    RW --> RE["retrieve<br/>3 × top_k candidates → drop < 0.35 →<br/>re-rank → keep top_k<br/>(this session only)"]
     RE --> N{"No hits AND<br/>query was rewritten?"}
     N -- yes --> RO["retrieve_original<br/>search again with the<br/>user's exact words"] --> AN
     N -- no --> AN["answer<br/>LLM returns JSON:<br/>{answer, source_ids}"]
     AN --> E((END))
 ```
 
-The graph runs while `PortalService` holds the storage lock, so it calls `IndexService.search_locked` (which doesn't take the lock again).
+**Locking.** Model calls no longer run under the global storage lock, so one slow answer doesn't block every other request. Instead, a lock per conversation (`conversation_locks`) stops two replies in the same conversation from interleaving. The storage lock is taken only briefly, to read the manifest and history before answering and to save the turns afterwards. If the knowledge base's documents changed in the meantime, the reply is rejected with 409 "The knowledge base changed during this reply. Send your question again." rather than being saved against the wrong documents.
+
+### Retrieval ranking ([`_search_chroma`](../app/ai_module/retrieval.py))
+
+1. Ask Chroma for `top_k × RETRIEVAL_CANDIDATE_MULTIPLIER` (default 4 × 3 = 12) nearest chunks, filtered to this session's documents.
+2. Drop any whose similarity (`1 − cosine distance`) is below `RETRIEVAL_MIN_SIMILARITY` (default **0.35**), so weakly related chunks never reach the model.
+3. Re-rank the survivors by `similarity + 0.20 × (share of the question's words that appear in the chunk)`. This lifts chunks that contain the exact terms asked about, such as a policy name or a figure.
+4. Keep the best `top_k`.
+
+If nothing passes the threshold, the answer step returns the fixed "I don't know" reply without calling the model.
+
+### Streaming
+
+The UI uses `/chat/stream`, which sends **Server-Sent Events**: one `data: {json}` line per event, using the `text/event-stream` content type.
+
+| Event | Meaning |
+|---|---|
+| `delta` | More answer text to append |
+| `reset` | Discard the text shown so far. Sent when the model's partial answer is revised rather than extended, or when the finished JSON fails validation (a bad route, or a document answer that becomes "I don't know") |
+| `done` | The final, validated `ChatResponse`, including sources. The UI replaces the streamed text with this |
+| `error` | A safe error message; the stream ends |
+
+Because the model replies in JSON (`{"answer": …}`), the server reads the partial JSON as it arrives (`parse_partial_json`) and forwards only the growing `answer` text. Both the router's general reply and the document answer stream this way; a `document` intent streams nothing until the document answer starts. The same guardrails as the non-streaming path apply before `done` is sent. The streaming path runs the same steps as the graph (rewrite, search, retry with the original question, answer) in a loop, so it can yield events as it goes.
 
 **How an answer is grounded and cited** ([`DocumentChatService.answer`](../app/ai_module/document_chat.py)):
 1. Retrieved chunks are numbered 1, 2, 3… and sent to the model as a JSON list of `{id, document, page, text}`, capped at 20,000 characters in total.
 2. The model must return `{"answer": "...", "source_ids": [1, 3]}`, or `{"answer": null, "source_ids": []}` if the excerpts don't support an answer. It's told to keep citations *out* of the answer text; the app builds them from the IDs.
 3. The app checks the reply against [`GroundedReply`](../app/ai_module/document_chat.py). If the JSON is invalid, an ID is out of range, there are no IDs, or the answer is "I don't know…", the user gets the fixed reply **"I don't know based on the uploaded documents."** with **no sources**.
-4. Only the **cited** chunks are returned as sources, one per (document, page), with a 350-character excerpt.
+4. Only the **cited** chunks are returned as sources, one per (document, page), with a 350-character excerpt and the document's `sha256`, which the UI uses to fetch the page preview (§5).
 
 ### Key design choices
 
@@ -392,6 +494,7 @@ The graph runs while `PortalService` holds the storage lock, so it calls `IndexS
 | **Strict JSON with one retry** | The model's routing decision is validated before it's used. One retry with a format reminder fixes most bad outputs; after that the user is asked to rephrase rather than getting a guess. |
 | **Query rewriting** (only when there's history) | "What about the penalty?" means nothing to a vector search on its own. The rewrite turns it into a full question first. |
 | **Retry with the original question** | If the rewritten query finds nothing, the user's exact words get a second chance. |
+| **Similarity floor + keyword re-rank** | Pure vector search always returns *something*, even for unrelated questions. The floor turns "nothing relevant" into a clean "I don't know", and the keyword bonus fixes cases where the exact term matters. |
 | **Search with the rewritten query, answer the original** | Retrieval gets a precise query; the answer still responds to what the user actually typed. |
 | **Sources come from `source_ids`, not from retrieval** | Retrieved-but-unused chunks are not shown, and the model can't invent a citation that wasn't in the request. |
 | **Filter by `sha256 IN session documents`** | Only this session's documents can appear in results. |
@@ -408,7 +511,9 @@ The graph runs while `PortalService` holds the storage lock, so it calls `IndexS
 
 Each turn is tagged with `answer_kind` (`general` or `document`). Only `document` turns are passed to the document graph as history, so small talk doesn't distort query rewriting. The browser keeps the current `conversation_id` in `sessionStorage`, so a refresh resumes the conversation; the **New Chat** button starts a fresh one. When old history is read back, small-talk turns saved by earlier versions are re-tagged as `general` and lose any sources.
 
-The chat model can differ from the analysis model: `CHAT_LLM_PROVIDER` wins if set; otherwise chat uses `LLM_PROVIDER` (§11).
+**Chat History** (`GET /api/conversations`) groups the saved turns by `conversation_id`, newest first. Each conversation is titled by its first question (up to 80 characters) and shows a message count. Pass `session_id` for a knowledge base's conversations, or leave it out for general chat. Because only the last 40 turns are stored, old conversations eventually drop off the list.
+
+The chat model can differ from the analysis model: `CHAT_LLM_PROVIDER` wins if set; otherwise chat uses `LLM_PROVIDER` (§11). Chat logic lives in [`ConversationService`](../app/services/conversations.py); `PortalService` just forwards to it.
 
 ---
 
@@ -418,9 +523,9 @@ The chat model can differ from the analysis model: `CHAT_LLM_PROVIDER` wins if s
 
 ```mermaid
 flowchart TD
-    A["POST /api/analyze (one file)"] --> K{"Cached result?<br/>(§9)"}
+    A["POST /api/analyze (one file)<br/>≥ 16 KB → background job"] --> K{"Cached result?<br/>(§9; revisions skip the cache)"}
     K -- yes --> OUT
-    K -- no --> B["Parse (analysis limits: 50 MB, 1,000 pages)"]
+    K -- no --> B["Parse (analysis limits: 15 MB, 150 pages)"]
     B --> C{"Text ≤ 16,000 chars?"}
     C -- yes --> F["One LLM call → JSON:<br/>title, summary, keywords, language"]
     C -- "no (or provider said 413)" --> S["Split into ~16,000-char sections<br/>(break at newline or space)"]
@@ -428,15 +533,15 @@ flowchart TD
     G --> CO["combine: sort summaries back into<br/>document order; reduce groups of 4<br/>until ≤ 8,000 chars"]
     CO --> F
     F --> V["Validate against DocumentAnalysis<br/>page_count + mode set by the server"]
-    V --> OUT["Response + X-Review-ID"]
+    V --> OUT["Save report → response + X-Review-ID"]
 ```
 
 This **map-reduce** pattern lets an LLM with a limited context window handle very long documents. The map step now runs in **parallel** through a LangGraph graph ([`_build_segmented_analysis`](../app/ai_module/document_analysis.py)): `dispatch_sections` sends one `Send` per section to `summarize_section`, and `combine` waits for all of them. `max_concurrency = 3` (`DOCUMENT_WORKFLOW_CONCURRENCY`) limits how many model calls run at once, to stay inside provider rate limits. Each summary carries its section index, so the result is in document order even though sections finish in any order.
 
 Other details, in [`document_analysis.py`](../app/ai_module/document_analysis.py):
 - **Custom instructions** (§9) are applied to both the section summaries and the final analysis.
-- **Groq "request too large" (413)** is handled by splitting the text in half and retrying, down to 512-character pieces.
-- **Groq rate limits (429)** are retried up to 3 times, waiting as long as the provider's `retry-after` header asks (up to 60 s). After that the user gets a clear 429 message.
+- **"Input too large" from any provider** (detected by [`is_provider_input_too_large`](../app/utils/provider_errors.py): HTTP 413, OpenAI's `context_length_exceeded`, or Gemini's token-count error) is handled by splitting the text in half and retrying, down to 512-character pieces.
+- **Rate limits** are no longer retried by EDIS itself. Each model client makes `MODEL_MAX_RETRIES` (default 1) SDK retries, and after that the user gets a clear 429 (§12).
 - **With Groq**, analysis output is capped at 1,024 tokens.
 - **Facts the server already knows aren't trusted to the model.** `page_count` and `mode` are overwritten with real values, and output that doesn't match the schema becomes a 502 "invalid response".
 
@@ -482,9 +587,9 @@ The three result shapes, all in [`CompareResponse`](../app/ai_module/schemas.py)
 
 ---
 
-## 9. Custom instructions, human review and caching
+## 9. Custom instructions, reports, human review and caching
 
-These three features wrap the analysis and compare workflows. They live in the route handlers in [`routes.py`](../app/api/routes.py).
+These features wrap the analysis and compare workflows. They're coordinated by `analyze_upload` / `compare_upload` in [`document_workflows.py`](../app/services/document_workflows.py), and run either directly or inside a background job (§4).
 
 ```mermaid
 sequenceDiagram
@@ -493,7 +598,7 @@ sequenceDiagram
     participant R as /api/analyze or /api/compare
     participant C as DocumentResultCache
     participant W as Analysis / Compare graph
-    participant V as ResultReviewStore
+    participant V as ResultReviewStore (reports)
 
     U->>R: file(s) + custom_instructions
     R->>R: Read bytes, build cache key
@@ -505,23 +610,35 @@ sequenceDiagram
         W-->>C: result, stored for 1 hour (cache_miss)
         C-->>R: result
     end
-    R->>V: create review (status = pending)
-    R-->>U: result + X-Review-ID header
-    U->>R: PUT /api/reviews/{id} Approve or Request changes
+    R->>V: save report: result + source files, status = pending
+    R-->>U: result + X-Review-ID (or via the background job)
+    U->>R: PUT /api/reviews/{id} — Request changes + note
+    U->>R: same file(s) + revision_of = {id}
+    R->>V: check: changes requested, same files in the same order
+    R->>W: run again with the note (cache skipped)
+    R->>V: save new report, revises_review_id = {id}
+    R-->>U: revised result + new X-Review-ID
 ```
 
 ### Custom instructions
 
 - A free-text field (up to 1,200 characters) in Analysis & Summary and Compare: for example "answer in Hindi" or "focus on penalties".
 - **How they reach the model** ([`document_prompt`](../app/ai_module/prompt_manager.py)): the instructions go in a *separate* message from the document text, and the system prompt is extended to say they apply **only when compatible with the rules**. Evidence rules, output format and source constraints always win, so instructions can change tone, language or focus but can't switch off grounding.
-- **Save as my default** stores them per user and per workflow in `instruction_defaults/<owner-hash>.json` (`PUT /api/instructions/{workflow}`); the UI prefills the field from `GET /api/instructions`. Saving an empty string clears the default.
+- **Save as my default** stores them per user and per workflow in `instruction_defaults/<owner-hash>.json` ([`InstructionDefaultsStore`](../app/services/instruction_defaults.py), `PUT /api/instructions/{workflow}`); the UI prefills the field from `GET /api/instructions`. Saving an empty string clears the default.
 
-### Human review
+### Reports ([`result_reviews.py`](../app/services/result_reviews.py), [`report_export.py`](../app/services/report_export.py))
 
-- Every analysis or compare response gets a new review record (`status = pending`) and its ID in the `X-Review-ID` header. The CORS config exposes that header to the browser.
+- Every successful analysis or comparison, **including cache hits**, is saved as a report in `result_reviews/<owner-hash>/<review-id>.json`. A report holds the full result, the source file names and hashes, the review status and note, and `revises_review_id` if it's a revision.
+- **My Reports** (`GET /api/reports`) lists your reports newest first. It can search by filename, filter by workflow and paginate. Opening one (`GET /api/reports/{id}`) reads it from disk, with no model call.
+- **Download** (`GET /api/reports/{id}/download?format=pdf|docx`) builds the file on request: PDF with `reportlab` (with page numbers), Word with `python-docx`. Both include the review status and note. A comparison includes its overview and the per-page results.
+- Reports are private: another user's report ID returns 404, the same as a missing one.
+
+### Human review and revisions
+
+- Every report starts as `pending`, and its ID is returned in the `X-Review-ID` header (or in the background job's result). The CORS config exposes that header to the browser.
 - `PUT /api/reviews/{id}` sets `approved` or `changes_requested`. A note is **required** for `changes_requested` ([`ReviewDecision`](../app/ai_module/schemas.py)).
-- Records are owned: another user's review ID returns 404, the same as a missing one. The ID must be 32 hex characters.
-- A **new review is created even on a cache hit**, so each result a user sees is reviewed on its own.
+- **Regenerating.** In the UI, Request changes immediately generates a revision. Under the hood, the same files are sent again with `revision_of = {id}`. The server checks that the review is `changes_requested` with a note, and that the workflow and files (names, hashes and order) match the original. Otherwise it returns 409. Then it reruns the workflow with the note as instructions. If there were original custom instructions, the note is labelled "Latest review instructions (take priority)". Revisions **skip the cache**, and each one gets its own pending review that links back to the previous report.
+- A **new report is created even on a cache hit**, so each result a user sees is reviewed on its own.
 
 ### Result cache ([`document_result_cache.py`](../app/services/document_result_cache.py))
 
@@ -567,15 +684,16 @@ The account database is created when the app starts. If that fails, the app logs
 
 ### Sessions: your private reading room
 
-A **session** is a workspace with its own documents, vector index and chat history. The `owner` is stamped on it at creation.
+A **session** (a **knowledge base** in the UI) is a workspace with its own name, documents, vector index and chat history. The `owner` is stamped on it at creation. `GET /api/sessions` lists only your own.
 
 ```mermaid
 flowchart TD
     subgraph sessions["output/storage/sessions/"]
         subgraph S1["3f2a…c90 (32-hex session id, folder mode 700)"]
-            MF["manifest.json<br/>owner, created_at, documents[],<br/>embedding_profile, vector_backend, dataset_key"]
+            MF["manifest.json<br/>owner, name, created_at, documents[],<br/>embedding_profile, vector_backend, dataset_key"]
             HI["history.json<br/>last 40 chat turns"]
             F1["{sha256}.pdf — original uploads"]
+            PA["parsed/ — one JSON per document,<br/>for page previews"]
         end
     end
     subgraph chroma["output/storage/chroma/"]
@@ -585,11 +703,12 @@ flowchart TD
 ```
 
 Safety rules in [`session_storage.py`](../app/services/session_storage.py) and [`security.py`](../app/security.py):
-- **Session, conversation and review IDs must be exactly 32 hex characters**, which makes path tricks like `../../etc` impossible.
-- **Ownership is checked before any work**, and before an upload's bytes are even processed. Someone else's session or review returns **404, not 403**, so attackers can't tell which IDs exist.
+- **Session, conversation, review and job IDs must be exactly 32 hex characters**, which makes path tricks like `../../etc` impossible.
+- **Ownership is checked before any work**, and before an upload's bytes are even processed. Someone else's session, review, report or job returns **404, not 403**, so attackers can't tell which IDs exist.
+- **No symlinks.** Stored file and parsed-copy paths are rejected if they're symlinks, so a planted link can't make EDIS read or delete files outside the storage folder.
 - **Atomic writes.** JSON is written to a temporary file, flushed to disk, then renamed over the original, so a crash never leaves a half-written file.
-- **Separate locks** (`threading.RLock` / `Lock`) for session files, general-chat history, instruction defaults and reviews. Everything is intentionally **single-server**; running several replicas would need object storage, a real database and a shared cache.
-- **Deleting a session** removes its Chroma collection and its folder.
+- **Locks.** A short global lock for manifest and history reads and writes; a lock per session for indexing and document deletion (`index_locks`); a lock per conversation for chat (`conversation_locks`); and separate locks for general-chat history, instruction defaults and reports. Everything is intentionally **single-server**; running several replicas would need object storage, a real database, a shared cache and a shared job queue.
+- **Deleting a session** removes its Chroma collection, its folder (uploads and parsed copies) and any old-style parsed copies under `output/<timestamp>/`.
 
 ### What the browser keeps
 
@@ -624,18 +743,28 @@ flowchart LR
 | `CHUNK_SIZE` / `CHUNK_OVERLAP` | 1600 / 100 | Characters per chunk / overlap |
 | `OUTPUT_DIR` / `STORAGE_DIR` / `DATASET_DIR` | `output/`, `output/storage`, `documents/` | Where data lives |
 | `CORS_ORIGINS` | `http://localhost:8080,http://127.0.0.1:8080` | Browser origins allowed to call the API |
+| `MODEL_TEMPERATURE` / `MODEL_TIMEOUT_SECONDS` / `MODEL_MAX_RETRIES` | 0 / 30 / 1 | Shared by all chat models; temperature 0–1, retries 0–3 |
+| `RETRIEVAL_MIN_SIMILARITY` / `RETRIEVAL_CANDIDATE_MULTIPLIER` | 0.35 / 3 | Retrieval floor (0–1) and how many extra candidates to fetch (1–10), §6 |
+| `REQUESTS_PER_MINUTE` / `REQUESTS_PER_DAY` / `AUTH_ATTEMPTS_PER_MINUTE` | 30 / 100 / 10 | Request limits, §4 |
+| `BACKGROUND_JOB_BYTES` / `MAX_BACKGROUND_JOBS_PER_USER` | 16000 / 2 | Upload size at which work becomes a background job; jobs per user, §4 |
+| `MAX_ANALYSIS_FILE_MB` / `MAX_ANALYSIS_PAGES` / `MAX_ANALYSIS_EXTRACTED_CHARS` | 15 / 150 / 500,000 | Analysis input limits, §5 |
 | `LANGSMITH_TRACING` / `LANGSMITH_API_KEY` / `LANGSMITH_PROJECT` | off / none / none | Optional tracing (§12); all three are needed to turn it on |
 | API keys | (none) | `OPENAI_API_KEY`, `GROQ_API_KEY`, `GOOGLE_API_KEY`, `HF_TOKEN` (or `HUGGINGFACEHUB_API_TOKEN`) |
 
-Only the key for the selected provider is required: with the default settings you need `OPENAI_API_KEY` and `HF_TOKEN`. The app never silently switches to another provider because a different key happens to be set. The upload, analysis and dataset limits in §5 are also configurable (`MAX_UPLOAD_MB`, `MAX_PAGES`, …).
+Only the key for the selected provider is required: with the default settings you need `OPENAI_API_KEY` and `HF_TOKEN`. The app never silently switches to another provider because a different key happens to be set. The other upload and dataset limits in §5 are also configurable (`MAX_UPLOAD_MB`, `MAX_PAGES`, …). Out-of-range limits fail validation at startup.
 
 ### Models, in [`model_provider.py`](../app/utils/model_provider.py)
 
 | Provider | Default model | Notes |
 |---|---|---|
-| OpenAI | `gpt-4.1-mini` | 30 s timeout, no automatic retries |
+| OpenAI | `gpt-4.1-mini` | |
 | Groq | `qwen/qwen3.8-27b` | On a rate limit, automatically falls back to `openai/gpt-oss-120b`, then `openai/gpt-oss-20b` |
-| Google | `gemini-3.5-flash-lite` | Temperature 0 |
+| Google | `gemini-3.5-flash-lite` | Gemini counts the first attempt as a retry, so EDIS adds 1 to keep the same behaviour |
+
+All three chat models use the shared `MODEL_TEMPERATURE`, `MODEL_TIMEOUT_SECONDS` and `MODEL_MAX_RETRIES` settings (default: temperature 0, 30 s timeout, 1 retry).
+
+| Embeddings | Default model | Notes |
+|---|---|---|
 | Embeddings (HF) | `BAAI/bge-small-en-v1.5` | Hosted API, 60 s timeout, batches of 32; local `fastembed` fallback (§5) |
 | Embeddings (Google) | `models/gemini-embedding-001` | |
 
@@ -668,13 +797,17 @@ Events you'll see:
 | `document_chat_rewrite`, `document_chat_search`, `document_chat_search_retry`, `document_chat_answer`, `chat_guardrail` | Chat graph steps and rejected model outputs |
 | `document_analysis_direct` / `_segmented` / `_section_completed` / `_combining`, `pdf_pages_aligned`, `pdf_pages_compared`, `document_compare_*` | Analysis and comparison progress |
 | `cache_hit` / `cache_miss`, `result_review_saved` | §9 |
-| `model_provider_rate_limit`, `model_provider_connection_error`, `model_provider_request_failed`, `embedding_provider_error`, `storage_operation_failed`, `unhandled_request_error` | Failures |
+| `background_job_failed` | A background job that ended in an error: job ID, error type, status code |
+| `chat_stream_failed` | A streaming reply that ended unexpectedly |
+| `model_provider_*`, `embedding_provider_error`, `storage_operation_failed`, `unhandled_request_error` | Failures |
 
 Logs record **metadata only** (status codes, counts, durations, error types and code locations), never document text, questions, custom instructions or API keys.
 
 ### Error diagnostics
 
-Every failure is logged through `log_failure` in [`main.py`](../app/main.py), which wraps the error in [`DocumentIntelligenceError`](../app/utils/custom_exception.py). Its `log_fields()` adds the error type, the file and line where it was raised (`source`) and the traceback frames (file, line, function), without the exception's message text, which could contain user data. Unexpected errors are sorted into provider failures (Groq, OpenAI or Google status errors, with the upstream HTTP status), storage failures (with the OS reason, such as "No space left on device") and everything else.
+Every failure is logged through `log_failure` in [`main.py`](../app/main.py), which wraps the error in [`DocumentIntelligenceError`](../app/utils/custom_exception.py). Its `log_fields()` adds the error type, the file and line where it was raised (`source`) and the traceback frames (file, line, function), without the exception's message text, which could contain user data. Storage failures are logged with the OS reason (such as "No space left on device"); everything else unexpected is logged as `unhandled_request_error`.
+
+**Provider errors are provider-neutral.** [`provider_failure`](../app/utils/provider_errors.py) follows an exception's `__cause__` chain to find an OpenAI, Groq, Gemini or `httpx` timeout error, and maps it to one safe category. The user sees the same message whichever provider is configured, and the provider's own error text (which could echo the prompt) is never shown. The same mapping is used for normal requests, background jobs and streams.
 
 ### LangSmith tracing (optional)
 
@@ -684,14 +817,17 @@ When enabled, the trace client is configured for privacy: **inputs and outputs a
 
 ### Error handling
 
-Provider errors are turned into clear, safe HTTP responses in [`main.py`](../app/main.py):
-
 | Problem | HTTP status | Message to the user |
 |---|---|---|
-| Provider rate limit (Groq/OpenAI) | 429 | "rate limit reached, try again in N seconds" (or "quota exhausted") |
-| Provider unreachable / timed out | 502 / 504 | "could not reach…" / "did not respond in time" |
-| Wrong OpenAI key | 502 | "Check OPENAI_API_KEY" |
+| Provider rate limit | 429 (+ `Retry-After` if the provider sent one) | "The model provider rate limit was reached. Please try again later." |
+| Provider quota exhausted (OpenAI `insufficient_quota`) | 429 | "The model provider quota is exhausted. Check the server's API usage or billing." |
+| Provider timed out | 504 | "The model provider did not respond in time." |
+| Wrong key or missing permission | 502 | "The model provider rejected the server credentials or permissions." |
+| Input too large for the model | 413 | "The input exceeded the model provider's size limit. Try a shorter document." |
+| Any other provider error | 502 | "The model provider could not complete the request." |
+| EDIS request limit or job-queue limit | 429 (+ `Retry-After` for request limits) | See §4 |
 | LLM returned malformed JSON (analysis/compare) | 502 | "The AI returned an invalid response" |
+| Knowledge base changed during a chat reply | 409 | "The knowledge base changed during this reply. Send your question again." |
 | Router output invalid twice (chat) | 422 | "I couldn't tell whether your question was about the documents. Please rephrase it." |
 | Document answer invalid or uncited (chat) | 200 | "I don't know based on the uploaded documents." with no sources |
 | Hugging Face out of credits | 503 (or local fallback) | see §5 |
@@ -709,12 +845,24 @@ The suite uses `pytest` with **mocked model responses**, so it needs no API keys
 
 | File | What it checks |
 |---|---|
-| `test_document_chat_graph.py` | Rewrite-retry, routing of greetings/typos/weather without RAG, the one-retry router guardrail, only valid `source_ids` returned, unsupported answers have no sources, general-chat memory survives a restart and is per user, document and general conversations stay separate |
-| `test_document_analysis_compare_graphs.py` | Custom instructions reach the model and get separate cache entries, per-user instruction defaults, reviews are owned and independent of cached results, shifted PDF pages align with additions/removals, long analysis splits and merges in order, short vs long text comparison modes |
-| `test_model_provider_config.py` | OpenAI is the default even when other keys exist, a missing key fails instead of falling back, per-provider model IDs, the chat-only override |
+| `test_document_chat_graph.py` | Rewrite-retry, routing of greetings/typos/weather without RAG, the one-retry router guardrail, only valid `source_ids` returned, unsupported answers have no sources, general-chat memory survives a restart and is per user, document and general conversations stay separate, Chat History listing and reopening, streamed answers keep their citations, only the same conversation is serialized, the manifest re-check before saving |
+| `test_document_analysis_compare_graphs.py` | Custom instructions reach the model and get separate cache entries, per-user instruction defaults, reviews are owned and independent of cached results, Request changes regenerates from the saved note and original files, saved reports survive a restart and are searchable per owner, old review records stay readable, shifted PDF pages align with additions/removals, long analysis splits and merges in order, short vs long text comparison modes |
+| `test_api_security.py` | Login/logout and the cross-origin block, ownership hiding other users' data, knowledge bases listed only for their owner, owner-scoped report downloads and page previews, JWT mode, upload validation, per-account rate and daily limits, the login-attempt limit, the streaming endpoint, background jobs owned and limited per user |
+| `test_ingestion_recovery.py` | A failed first upload isn't published and can rebuild with new embeddings, a failed later upload leaves the index searchable, dataset reuse, session and single-document deletion clean up everything, the retrieval floor and re-rank |
+| `test_report_export.py` | PDF and Word export for analysis and comparison reports |
+| `test_documentation_page.py` | `/docs` renders the README with a table of contents, `/api-reference` keeps Swagger, and script tags and `javascript:` links are stripped |
+| `test_model_provider_config.py` | OpenAI is the default even when other keys exist, a missing key fails instead of falling back, per-provider model IDs, the chat-only override, shared generation settings, provider-neutral rate-limit errors |
 | `test_request_logging.py` | Console progress messages and structured failure details, with sensitive values kept out of the logs |
 
-**CI** ([`.github/workflows/ci.yml`](../.github/workflows/ci.yml)) runs on every push and pull request with Python 3.12: `flake8 --select E9,F` (syntax errors and Pyflakes findings such as undefined names), then `pytest -q tests`. It sets `PYTHON_DOTENV_DISABLED=1` and turns LangSmith off, so no local `.env` or keys are involved.
+**CI** ([`.github/workflows/ci.yml`](../.github/workflows/ci.yml)) runs three jobs on every push and pull request, with Python 3.12:
+
+| Job | What it does |
+|---|---|
+| `lint-and-test` | Installs `requirements-dev.txt`, then runs `flake8 --select E9,F` and `pytest -q tests`. It sets `PYTHON_DOTENV_DISABLED=1` and turns LangSmith off, so no local `.env` or keys are involved |
+| `security` | `pip-audit` on `requirements.txt` and a Bandit scan of `app/` and `data_downloading_script/` (medium severity and up) |
+| `docker-build` | `docker build` of the application image |
+
+`pip-audit` ignores four ChromaDB advisories (`PYSEC-2026-311`, `-3813`, `-3814`, `-3815`). They affect Chroma's *server*, while EDIS only uses the embedded `PersistentClient`. Remove the exceptions when patched versions ship, or before enabling a Chroma server.
 
 ### Offline chat evaluation ([`evals.py`](../app/ai_module/evals.py))
 
@@ -742,24 +890,27 @@ cp .env.example .env            # add OPENAI_API_KEY and HF_TOKEN at minimum
 uvicorn app.main:app --reload --port 8080
 ```
 
-Open <http://localhost:8080>, sign up, then click **Load Dataset** or upload files.
+Open <http://localhost:8080>, sign up, then click **Load Dataset** or upload files. The project docs are at `/docs` and the Swagger API reference is at `/api-reference`. Run **one** uvicorn worker: background-job status is kept in process memory (§4).
 
-**Tests:**
+**Tests and checks** (`requirements-dev.txt` includes the runtime dependencies):
 
 ```bash
+pip install -r requirements-dev.txt
 export PYTHON_DOTENV_DISABLED=1 LANGSMITH_TRACING=false LANGSMITH_TRACING_V2=false
 python -m flake8 --select E9,F app data_downloading_script tests
 python -m pytest -q tests
+python -m pip_audit -r requirements.txt
+python -m bandit -r app data_downloading_script -ll
 ```
 
-**With Docker** (Dockerfile written but **not yet tested**):
+**With Docker** (CI builds the image on every push; it hasn't been run yet):
 
 ```bash
 docker build -t edis .
 docker run --rm -p 8080:8080 -v "$PWD/.env:/app/.env:ro" -v edis-data:/app/output edis
 ```
 
-The image installs `libgomp1` (needed by fastembed's ONNX runtime on slim images), runs as a non-root user, excludes `.env` and runtime data (see `.dockerignore`), and has a health check on `/api/health`.
+The image installs `libgomp1` (needed by fastembed's ONNX runtime on slim images), runs as a non-root user, declares `/app/output` as a volume, excludes `.env` and runtime data (see `.dockerignore`), and has a health check on `/api/health`.
 
 **Document downloader** (separate from the app): `cd data_downloading_script && streamlit run streamlit_app.py`. Files go to `data_downloading_script/downloads/`.
 
@@ -767,25 +918,29 @@ The image installs `libgomp1` (needed by fastembed's ONNX runtime on slim images
 
 ## 15. Current status and keeping this doc current
 
-### Status as of 2026-11-28
+### Status as of 2026-11-29
 
 | Area | Status |
 |---|---|
-| Chat (routing + RAG), analysis, comparison, accounts, sessions, dataset indexing | Implemented, as LangGraph workflows |
-| Custom instructions, human review, result caching, chat memory | Implemented |
-| Structured logs, error diagnostics, optional LangSmith tracing | Implemented |
-| Automated tests and CI | 31 tests passing locally; CI runs on GitHub |
+| Chat (routing + RAG), analysis, comparison, accounts, knowledge bases, dataset indexing | Implemented, as LangGraph workflows |
+| Streaming chat, Chat History, document deletion, cited-page preview | Implemented |
+| Custom instructions, reports with PDF/Word export, human review with revisions, result caching | Implemented |
+| Background jobs, request limits, retrieval floor and re-rank | Implemented |
+| Structured logs, error diagnostics, provider-neutral errors, optional LangSmith tracing | Implemented |
+| Automated tests and CI | 66 tests passing locally; CI adds a dependency audit, Bandit and a Docker build |
 | Offline chat evaluation | Implemented (seven cases) |
-| Docker | Written, not yet built or tested |
+| Docker | Built by CI; not yet run as a container |
 | Cloud deployment (AWS ECS) | Not started |
 | MCP client/server, LLM gateway | Not started; the app calls providers directly |
-| Scale | Single server only (local files, in-process locks and cache) |
+| Scale | Single server, single worker (local files, in-process locks, cache and job queue) |
 
 ### Known gaps
 
 | Gap | Risk | Fix |
 |---|---|---|
-| The same-origin (CSRF) check in [`main.py`](../app/main.py) covers only `POST` and `DELETE`, not the new `PUT` endpoints (`/api/instructions/{workflow}`, `/api/reviews/{review_id}`) | Low: the `edis_login` cookie is `SameSite=Strict`, so most browsers won't send it on cross-site requests | Add `"PUT"` to the method check: `request.method in ("POST", "PUT", "DELETE")` |
+| `pip-audit` in CI ignores four ChromaDB server advisories | Low while only the embedded Chroma client is used | Remove the `--ignore-vuln` lines once patched versions are released, or before enabling a Chroma server |
+
+The same-origin check now covers `PUT` as well (fixed upstream on 2026-11-29).
 
 ### How to update this document
 
@@ -793,15 +948,15 @@ When you change code, update the matching section:
 
 | If you change… | Update |
 |---|---|
-| A route or endpoint | §4 endpoint table |
-| Parsing, limits, chunking, embeddings | §5 |
-| `document_chat.py`, `document_chat_graph.py` or chat logic in `document_workflows.py` | §6 |
+| A route or endpoint, background jobs or request limits | §4 |
+| Parsing, limits, chunking, embeddings, document deletion or page preview | §5 |
+| `document_chat.py`, `document_chat_graph.py`, `conversations.py` or retrieval ranking | §6 |
 | `document_analysis.py` | §7 |
 | `document_compare.py` or `schemas.py` | §8 |
-| Instructions, reviews or the result cache | §9 |
-| Auth, accounts, session storage | §10 |
+| Instructions, reports, reviews or the result cache | §9 |
+| Auth, accounts, session storage or locks | §10 |
 | `config.py` or `model_provider.py` | §11 |
-| Logging, tracing or exception handlers | §12 |
+| Logging, tracing, `provider_errors.py` or exception handlers | §12 |
 | Tests, CI or `evals.py` | §13 |
 | A new file or folder | §3 project map, and §2 if it's a new component |
 
@@ -844,3 +999,8 @@ Then bump **Last updated** at the top. Diagrams are Mermaid code blocks; GitHub 
 | **Pydantic** | A library that validates data against a defined shape (the schemas in `schemas.py`) |
 | **structlog** | A library for structured (JSON) logging |
 | **Thread pool** | Background workers that run slow tasks so the server stays responsive |
+| **Background job** | Work that runs after the request returns (`202 Accepted`); the browser polls for the result |
+| **Server-Sent Events (SSE)** | A simple way for a server to push a stream of text messages over one HTTP response; used to stream chat replies |
+| **Rate limit / quota** | A cap on how many requests are allowed per minute (rate) or per day (quota) |
+| **Re-ranking** | Re-ordering search results with a second scoring rule after the first search |
+| **Knowledge base** | The UI name for a session: a named set of documents with its own index and chats |
