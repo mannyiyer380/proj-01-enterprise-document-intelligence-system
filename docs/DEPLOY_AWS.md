@@ -173,7 +173,7 @@ Snapshots cost about $0.05 per GB a month and survive the instance being deleted
 | Symptom | Likely cause and fix |
 |---|---|
 | **Deploy to AWS** is skipped | `AWS_ROLE_ARN` isn't set as a repository *variable* (not a secret), or CI failed. |
-| "Not authorized to perform sts:AssumeRoleWithWebIdentity" | The workflow ran on a branch other than `main`, or the repo name passed to `setup-aws.sh` was wrong. Re-run the script with the right `owner/repo`. |
+| "Not authorized to perform sts:AssumeRoleWithWebIdentity" | The GitHub identity didn't match the `edis-github-deploy` role. Either the workflow ran on a branch other than `main`, or the repo name passed to `setup-aws.sh` was wrong. Re-run the script with the right `owner/repo`. The script allows both GitHub identity formats: the classic `repo:owner/name:...` and the newer immutable `repo:owner@id/name@id:...`, which it looks up from GitHub. |
 | ECS event: "unable to place a task… no container instance met all of its requirements" | The instance hasn't joined the cluster yet: ECS → `edis` → **Infrastructure** should list 1 container instance. Wait a few minutes after launch. If it never appears, check the instance is running and has the `edis-ecs-instance-role`. |
 | Task stops with "ResourceInitializationError… ssm" | A `/edis/...` parameter is missing. Re-run `setup-aws.sh`. |
 | `edis` container keeps restarting | CloudWatch `/ecs/edis`, stream `edis/...`. Usually a missing or wrong key (e.g. `OPENAI_API_KEY required`). |

@@ -86,13 +86,23 @@ if ! aws iam get-open-id-connect-provider --open-id-connect-provider-arn "$OIDC_
     --thumbprint-list 6938fd4d98bab03faadb97b34396831e3780aea1 >/dev/null
 fi
 # Only workflows running on the main branch of this repo can use the role.
+# GitHub identifies a workflow by its "sub" claim. Newer repos use an immutable format that
+# includes numeric IDs (repo:owner@123/name@456:...), so ask GitHub which prefix this repo uses
+# and accept both that and the classic format (repo:owner/name:...).
+SUBS="\"repo:${GITHUB_REPO}:ref:refs/heads/main\""
+SUB_PREFIX=$(curl -fsS "https://api.github.com/repos/$GITHUB_REPO/actions/oidc/customization/sub" 2>/dev/null \
+  | python3 -c "import json, sys; print(json.load(sys.stdin).get('sub_claim_prefix') or '')" 2>/dev/null || true)
+if [ -n "$SUB_PREFIX" ] && [ "$SUB_PREFIX" != "repo:${GITHUB_REPO}" ]; then
+  SUBS="$SUBS, \"${SUB_PREFIX}:ref:refs/heads/main\""
+fi
+echo "GitHub identities allowed: $SUBS"
 TRUST="{
   \"Version\": \"2012-10-17\",
   \"Statement\": [{\"Effect\": \"Allow\", \"Principal\": {\"Federated\": \"$OIDC_ARN\"},
     \"Action\": \"sts:AssumeRoleWithWebIdentity\",
     \"Condition\": {\"StringEquals\": {
       \"token.actions.githubusercontent.com:aud\": \"sts.amazonaws.com\",
-      \"token.actions.githubusercontent.com:sub\": \"repo:$GITHUB_REPO:ref:refs/heads/main\"}}}]}"
+      \"token.actions.githubusercontent.com:sub\": [$SUBS]}}}]}"
 if role_exists "$DEPLOY_ROLE"; then
   aws iam update-assume-role-policy --role-name "$DEPLOY_ROLE" --policy-document "$TRUST"
 else
