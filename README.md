@@ -196,6 +196,8 @@ None of them need API keys.
 
 The audit has a temporary exception for four ChromaDB server advisories (`PYSEC-2026-311`, `PYSEC-2026-3813`, `PYSEC-2026-3814` and `PYSEC-2026-3815`). EDIS only uses Chroma's embedded `PersistentClient` with its own embeddings, not the Chroma server those advisories cover. Remove the exceptions when patched versions are released, or before enabling a Chroma server. [ChromaDB issue](https://github.com/chroma-core/chroma/issues/7909)
 
+It also has a temporary exception for four `orjson` advisories (`PYSEC-2026-4403` to `PYSEC-2026-4406`, published 8–10 December 2026): hash collisions and memory-safety bugs in `orjson.loads()` and `orjson.dumps()`. `orjson` 3.13.0 is required by ChromaDB and LangSmith and is the latest release, so there is no fixed version to upgrade to yet. Check for a new `orjson` release regularly; when one is out, upgrade and remove these four exceptions.
+
 Run the same checks locally. `requirements-dev.txt` includes the runtime dependencies plus the test and audit tools:
 
 ```bash
@@ -203,7 +205,7 @@ pip install -r requirements-dev.txt
 export PYTHON_DOTENV_DISABLED=1 LANGSMITH_TRACING=false LANGSMITH_TRACING_V2=false
 python -m flake8 --select E9,F app data_downloading_script tests
 python -m pytest -q tests
-python -m pip_audit -r requirements.txt      # unfiltered: also shows the ChromaDB advisories
+python -m pip_audit -r requirements.txt      # unfiltered: also shows the ChromaDB and orjson advisories
 python -m bandit -r app data_downloading_script -ll
 ```
 

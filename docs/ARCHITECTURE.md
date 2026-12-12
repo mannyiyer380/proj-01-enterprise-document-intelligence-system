@@ -946,6 +946,7 @@ The image installs `libgomp1` (needed by fastembed's ONNX runtime on slim images
 | Gap | Risk | Fix |
 |---|---|---|
 | `pip-audit` in CI ignores four ChromaDB server advisories | Low while only the embedded Chroma client is used | Remove the `--ignore-vuln` lines once patched versions are released, or before enabling a Chroma server |
+| `pip-audit` in CI ignores four `orjson` 3.13.0 advisories (`PYSEC-2026-4403` to `4406`: hash collisions and memory-safety bugs) | Moderate: `orjson` is used indirectly by ChromaDB and LangSmith, and it can't be ruled out that crafted input reaches it. No fixed release exists yet | Upgrade `orjson` and remove the four exceptions as soon as a patched release is out |
 
 The same-origin check now covers `PUT` as well (fixed upstream on 2026-11-29).
 
