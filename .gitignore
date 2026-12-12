@@ -33,6 +33,3 @@ documents_archive/
 
 # Files saved by the document downloader
 data_downloading_script/downloads/
-
-# Server settings with API keys (see deploy/server.env.template)
-deploy/server.env

@@ -187,6 +187,8 @@ proj-01-enterprise-document-intelligence-system/
 │   └── ui/                        # Static front end: index, workspace, account and docs pages + JS/CSS
 ├── tests/                         # Pytest suite with mocked models (§13)
 ├── .github/workflows/ci.yml       # CI: lint + tests, dependency audit + Bandit, Docker build
+├── .github/workflows/deploy.yml   # After CI passes on main: push image to ECR, update the ECS service
+├── deploy/ecs/                    # ECS task definition, instance user data, one-time AWS setup script
 ├── requirements.txt               # Runtime dependencies
 ├── requirements-dev.txt           # Runtime + flake8, pytest, pip-audit, bandit
 ├── documents/                     # Sample dataset used by "Load Dataset"
@@ -935,7 +937,7 @@ The image installs `libgomp1` (needed by fastembed's ONNX runtime on slim images
 | Automated tests and CI | 70 tests passing locally; CI adds a dependency audit, Bandit and a Docker build |
 | Offline chat evaluation | Implemented (seven cases) |
 | Docker | Built by CI; not yet run as a container |
-| Cloud deployment (AWS) | Files and guide ready for one EC2 server behind Caddy ([DEPLOY_AWS.md](DEPLOY_AWS.md)); not yet deployed |
+| Cloud deployment (AWS) | ECR + ECS (EC2 launch type) + IAM, deployed by GitHub Actions; setup and guide ready ([DEPLOY_AWS.md](DEPLOY_AWS.md)), not yet deployed |
 | MCP client/server, LLM gateway | Not started; the app calls providers directly |
 | Scale | Single server, single worker (local files, in-process locks, cache and job queue) |
 

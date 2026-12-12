@@ -3,7 +3,7 @@
 # Secrets: pass keys at runtime instead (see README)
 .env
 .env.*
-# Deployment files, including deploy/server.env with the server's keys
+# Deployment files (ECS task definition and setup scripts)
 deploy/
 
 # Git and editor files

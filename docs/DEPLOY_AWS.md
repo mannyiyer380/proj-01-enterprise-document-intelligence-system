@@ -1,69 +1,75 @@
-# Deploy EDIS on AWS (Free plan)
+# Deploy EDIS on AWS with ECR, ECS and IAM (Free plan)
 
-This guide runs EDIS on **one EC2 server** with Docker. [Caddy](https://caddyserver.com/) sits in front of the app and gets a free HTTPS certificate.
+EDIS runs on **Amazon ECS** using the **EC2 launch type**: one `t3.small` instance runs one copy of the app. **GitHub Actions** builds the Docker image, pushes it to **Amazon ECR** and tells ECS to run it. **IAM** roles control who may do what, and the API keys live in **SSM Parameter Store**. [Caddy](https://caddyserver.com/) runs next to the app and gets a free HTTPS certificate.
 
 ```mermaid
 flowchart LR
-    U["Browser"] -- "https :443" --> C["Caddy container<br/>HTTPS certificate"]
-    C -- "http :8080<br/>(internal only)" --> A["EDIS container<br/>uvicorn, 1 worker"]
-    A --> V[("Docker volume<br/>/app/output: accounts,<br/>Chroma, chats, reports")]
+    Dev["git push to main"] --> CI["GitHub Actions<br/>Python CI"]
+    CI -- "tests pass" --> D["Deploy to AWS workflow<br/>signs in via OIDC (IAM role)"]
+    D -- "docker push" --> ECR[("ECR<br/>edis images")]
+    D -- "new task definition" --> ECS["ECS service 'edis'<br/>1 copy"]
+    subgraph EC2["EC2 t3.small (ECS cluster 'edis')"]
+        C["caddy container<br/>:80 / :443, HTTPS"] -- "http :8080" --> A["edis container"]
+        A --> V[("/srv/edis on the<br/>instance disk")]
+    end
+    ECS -- "pulls image" --> ECR
+    ECS --> EC2
+    SSM[("SSM Parameter Store<br/>/edis/* keys")] -. "injected at start" .-> A
+    U["Browser"] -- "https" --> C
     A -- "API calls" --> O["OpenAI<br/>Hugging Face"]
 ```
 
-## Why this design
+## What each AWS service does here
+
+| Service | What it does in EDIS |
+|---|---|
+| **ECR** (Elastic Container Registry) | Private store for the EDIS Docker images. GitHub Actions pushes one per deploy; only the 3 newest are kept. |
+| **ECS** (Elastic Container Service) | Runs the containers. The **task definition** ([deploy/ecs/task-definition.json](../deploy/ecs/task-definition.json)) says what to run: the `edis` and `caddy` containers, memory, ports, environment variables, keys and folders. The **service** keeps exactly one copy running and replaces it on each deploy. |
+| **EC2** | The `t3.small` machine ECS runs the containers on ("EC2 launch type"). It uses AWS's ECS-optimized Amazon Linux 2023 image. |
+| **IAM** (Identity and Access Management) | Three roles, described below. |
+| **SSM Parameter Store** | Holds `OPENAI_API_KEY` and `HF_TOKEN` (encrypted), plus the site address. ECS passes them to the containers as environment variables when they start. |
+| **CloudWatch Logs** | Container logs, in log group `/ecs/edis`, kept 14 days. |
+
+### The three IAM roles
+
+| Role | Used by | Allowed to |
+|---|---|---|
+| `edis-github-deploy` | GitHub Actions, through OpenID Connect (OIDC), so no AWS keys are stored in GitHub. Only workflows on this repo's `main` branch can use it. | Push images to the `edis` ECR repository, register task definitions, and update the `edis` service. |
+| `edis-task-execution-role` | ECS, when it starts the containers | Pull the image from ECR, write logs, read the `/edis/*` parameters. |
+| `edis-ecs-instance-role` | The EC2 instance | Join the ECS cluster. Also allows a browser shell through **Session Manager**, so no SSH key or open SSH port is needed. |
+
+## Why ECS on EC2 instead of Fargate
 
 | EDIS needs | This setup |
 |---|---|
-| Exactly one running copy, because background-job status lives in memory | One server, one app container |
-| A disk that survives redeploys | Docker volumes on the server's disk |
+| Exactly one running copy, because background-job status lives in memory | ECS service with 1 copy. `minimumHealthyPercent=0` and `maximumPercent=100` make ECS stop the old copy before starting the new one. |
+| A disk that survives redeploys | Folders under `/srv/edis` on the instance's disk, mounted into the containers |
 | About 2 GB of memory | `t3.small` (2 GB) plus 2 GB of swap |
-| HTTPS, so login cookies are secure and the same-origin check passes | Caddy with a free Let's Encrypt certificate |
-| Low cost on the Free plan | No load balancer, NAT gateway or managed database |
+| HTTPS, so login cookies are secure and the same-origin check passes | Caddy container with a free Let's Encrypt certificate |
+| Low cost on the Free plan | No load balancer, EFS or NAT gateway |
 
-**Cost:** roughly $25–30 a month of AWS credits for the instance, a 20 GB disk and a public IP. The Free plan gives $100–200 of credits and lasts 6 months. OpenAI usage is billed separately by OpenAI.
+The setup taught most often is **Fargate + an Application Load Balancer + EFS**. It uses the same ECR, ECS and IAM ideas, but costs roughly $60–80 a month of credits, against roughly $25–30 for this setup. The load balancer alone is about $16+ a month. Switching later mainly means changing the launch type and adding the load balancer and EFS.
 
-**When the Free plan ends**, after 6 months or when the credits run out, AWS closes the account unless you upgrade. The server and all its data go with it. Back up first (step 9).
-
-## How this compares to ECR, ECS and IAM
-
-This guide and the usual ECR/ECS/IAM setup have the same goal: run the EDIS Docker image on AWS. This guide is the simplest version, "rent a computer and run Docker on it". ECR/ECS/IAM is the managed version, "hand AWS your image and tell it how to run it", which is closer to how companies deploy.
-
-### What each service does
-
-| AWS service | What it does | In this guide |
-|---|---|---|
-| **ECR** (Elastic Container Registry) | A private store for Docker images. You build the image once, push it to ECR, and servers pull it from there. | Not used. The server builds the image itself from the code on GitHub. |
-| **ECS** (Elastic Container Service) | AWS's container manager. A **task definition** describes what to run: image, memory, ports, environment variables and secrets. ECS runs it, restarts it if it crashes, and replaces it with new versions. It runs tasks on **Fargate** (AWS manages the servers) or on **EC2** (your own instances). | Not used. Docker Compose does a small version of this job on one machine. |
-| **IAM** (Identity and Access Management) | Permissions: who and what may do what. For example, "ECS may pull from ECR and read the OpenAI key", or "GitHub Actions may push images". | Barely used. You connect to the server over SSH. |
-
-### The usual ECS setup and its cost
-
-The setup most often taught is **Fargate + an Application Load Balancer (ALB) + EFS** for storage. It costs roughly $60–80 a month of credits, so $200 of Free plan credits lasts about 3 months. The load balancer alone is about $16+ a month.
-
-### An ECS version that fits the Free plan
-
-The same three services can be used for about the same cost as this guide, roughly $25–30 a month:
-
-1. **ECR:** GitHub Actions builds the image and pushes it to ECR on every push to `main`. Storing a ~1.5 GB image costs a few cents a month.
-2. **IAM:** two roles.
-   - One lets GitHub Actions push to ECR without storing AWS keys in GitHub (OpenID Connect).
-   - One lets ECS pull the image and read the API keys from **SSM Parameter Store**, which replaces `deploy/server.env`.
-3. **ECS on EC2:** one `t3.small` runs one copy of a task with two containers, EDIS and Caddy (for HTTPS).
-   - Data lives on that instance's disk.
-   - The service needs `minimumHealthyPercent: 0` and `maximumPercent: 100`, so ECS stops the old copy before starting the new one. Otherwise two copies would fight over ports 80 and 443, and EDIS must only ever run one copy.
-
-In that version, an ECS task definition and a GitHub Actions deploy job replace most of `deploy/`. Caddy and the production login setting (`AUTH_MODE=sqlite`) stay the same.
-
-### Which to choose
-
-| | This guide (EC2 + Docker Compose) | ECS on EC2 | Fargate + ALB + EFS |
+| | Docker Compose on one server | **ECS on EC2 (this guide)** | Fargate + ALB + EFS |
 |---|---|---|---|
 | AWS services to learn | EC2 | EC2, ECR, ECS, IAM, SSM | ECR, ECS, Fargate, IAM, SSM, ALB, EFS, VPC |
-| How a new version goes live | `git pull` and `docker compose up` on the server | Automatic: push to `main` → CI → ECR → ECS | Automatic, as for ECS on EC2 |
+| How a new version goes live | `git pull` and `docker compose up` on the server | Automatic: push to `main` → CI → ECR → ECS | Automatic |
 | Approximate cost | $25–30 a month | $25–30 a month | $60–80 a month |
-| Best for | Getting online quickly | Learning ECR/ECS/IAM on the Free plan | Production with more users |
+
+**Cost:** roughly $25–30 a month of credits for the instance, its 30 GB disk and the Elastic IP. ECR storage, Parameter Store (standard parameters) and a small amount of CloudWatch Logs cost cents or nothing. The Free plan gives $100–200 of credits and lasts 6 months. OpenAI usage is billed separately by OpenAI.
+
+**When the Free plan ends**, after 6 months or when the credits run out, AWS closes the account unless you upgrade. The instance and all its data go with it. Back up first (step 7).
 
 ---
+
+## Files
+
+| File | Purpose |
+|---|---|
+| [deploy/ecs/setup-aws.sh](../deploy/ecs/setup-aws.sh) | One-time setup, run in AWS CloudShell. Creates everything below; safe to run again. |
+| [deploy/ecs/task-definition.json](../deploy/ecs/task-definition.json) | The ECS task definition. `__ACCOUNT_ID__`, `__REGION__` and `__IMAGE__` are filled in when it is registered. |
+| [deploy/ecs/instance-user-data.sh](../deploy/ecs/instance-user-data.sh) | Runs once when the instance first boots: joins the cluster, creates `/srv/edis`, adds swap. |
+| [.github/workflows/deploy.yml](../.github/workflows/deploy.yml) | "Deploy to AWS": after CI passes on `main`, builds and pushes the image and updates the ECS service. |
 
 ## 1. Set a budget alert (do this first)
 
@@ -72,138 +78,103 @@ In that version, an ECS task definition and a GitHub Actions deploy job replace 
 
 Also set a monthly spending limit in your OpenAI account (**Settings → Limits**).
 
-## 2. Launch the server
+## 2. Pick a region and open CloudShell
 
-AWS console → **EC2** → pick a region near you (top right) → **Launch instance**:
+1. In the AWS console, choose a region near you (top right), e.g. **US East (N. Virginia)** `us-east-1`. Everything is created in this region.
+2. Open **CloudShell**: the `>_` icon in the top bar. It's a free terminal in the browser, already signed in to your account.
 
-| Setting | Value |
-|---|---|
-| Name | `edis` |
-| Image (AMI) | **Ubuntu Server 24.04 LTS**, 64-bit (x86) |
-| Instance type | **t3.small** (check it shows *Free tier eligible*) |
-| Key pair | **Create new key pair** → name `edis-key`, type RSA, format `.pem`. Your browser downloads `edis-key.pem`; keep it safe |
-| Network settings → Firewall | **Create security group**, tick: **Allow SSH from My IP**, **Allow HTTPS from the internet**, **Allow HTTP from the internet** |
-| Storage | **20 GiB gp3** |
+## 3. Run the setup script
 
-Click **Launch instance**.
-
-## 3. Give it a fixed address (Elastic IP)
-
-Without this, the IP changes every time the server is stopped and started.
-
-1. EC2 → **Elastic IPs** → **Allocate Elastic IP address** → **Allocate**.
-2. Select it → **Actions** → **Associate Elastic IP address** → choose the `edis` instance → **Associate**.
-
-Write down the IP, e.g. `203.0.113.10`. Your site address will be the IP with dashes plus `.sslip.io`, e.g. **`203-0-113-10.sslip.io`**. [sslip.io](https://sslip.io) is a free service that points that name at your IP, which lets Caddy get an HTTPS certificate without buying a domain. If you own a domain, create an `A` record pointing to the IP and use that name instead.
-
-## 4. Connect to the server
-
-On your Mac:
-
-```bash
-chmod 400 ~/Downloads/edis-key.pem
-ssh -i ~/Downloads/edis-key.pem ubuntu@203.0.113.10
-```
-
-(Or use **EC2 → Instances → edis → Connect → EC2 Instance Connect** in the browser.)
-
-## 5. Install Docker and get the code
-
-On the server:
+In CloudShell:
 
 ```bash
 git clone https://github.com/mannyiyer380/proj-01-enterprise-document-intelligence-system.git edis
-cd edis/deploy
-bash setup-server.sh
-exit
+cd edis/deploy/ecs
+bash setup-aws.sh mannyiyer380/proj-01-enterprise-document-intelligence-system
 ```
 
-Log back in with the same `ssh` command so the Docker group change takes effect.
+The script prints each step as it goes:
 
-If the GitHub repo is **private**, `git clone` asks for a username and password. Use your GitHub username and a [personal access token](https://github.com/settings/tokens) with read access to the repo, not your GitHub password.
+1. ECR repository `edis`
+2. CloudWatch log group `/ecs/edis`
+3. The three IAM roles, and the GitHub OIDC provider
+4. Security group `edis-web` (ports 80 and 443 open; no SSH)
+5. An Elastic IP. Your site address is that IP with dashes plus `.sslip.io`, e.g. `203-0-113-10.sslip.io`. [sslip.io](https://sslip.io) is a free service that points that name at your IP, so Caddy can get a certificate without you buying a domain.
+6. Parameters `/edis/EDIS_SITE` and `/edis/CORS_ORIGINS`. **It asks you to paste `OPENAI_API_KEY` and `HF_TOKEN`**; typing is hidden. They are stored encrypted as `/edis/OPENAI_API_KEY` and `/edis/HF_TOKEN`.
+7. ECS cluster `edis`
+8. The `t3.small` instance, with the Elastic IP attached
+9. The task definition, and the ECS service `edis` with 0 copies. There's no image to run yet.
 
-## 6. Add your settings and keys
+At the end it prints two values for GitHub. Keep that output.
 
-```bash
-cd ~/edis/deploy
-cp server.env.template server.env
-nano server.env
-```
+To see what was created, open each service in the console: **ECR**, **ECS → Clusters → edis**, **IAM → Roles**, **Systems Manager → Parameter Store**, **EC2 → Instances**.
 
-Fill in:
+## 4. Connect GitHub to AWS
 
-- `EDIS_SITE`: your site address without `https://`, e.g. `203-0-113-10.sslip.io`
-- `CORS_ORIGINS`: the same address with `https://`, e.g. `https://203-0-113-10.sslip.io`
-- `OPENAI_API_KEY` and `HF_TOKEN`: the same values as in your local `.env`
+1. On GitHub, open your repo → **Settings** → **Secrets and variables** → **Actions** → **Variables** tab → **New repository variable**.
+2. Add the two values the script printed:
 
-Save with **Ctrl+O, Enter, Ctrl+X**, then lock the file so only you can read it:
+| Name | Example value |
+|---|---|
+| `AWS_REGION` | `us-east-1` |
+| `AWS_ROLE_ARN` | `arn:aws:iam::123456789012:role/edis-github-deploy` |
 
-```bash
-chmod 600 server.env
-```
+These are not secrets: the role can only be used by workflows on this repo's `main` branch.
 
-`server.env` is git-ignored, so it is never committed.
+## 5. Deploy
 
-## 7. Start EDIS
+The deploy workflow only exists on GitHub once it is on `main`, so merge this branch into `main` first. After that, every push to `main` deploys automatically once **Python CI** passes.
 
-```bash
-cd ~/edis/deploy
-docker compose up -d --build
-```
+To deploy by hand: GitHub → **Actions** → **Deploy to AWS** → **Run workflow** → branch `main`.
 
-The first build takes several minutes. Then check:
+The first deploy takes about 10 minutes: building the image, pushing it, then ECS pulling and starting it. Watch it in:
 
-```bash
-docker compose ps                 # both containers "running"; edis turns "healthy" after ~30 s
-docker compose logs -f caddy      # look for "certificate obtained successfully"; Ctrl+C to stop following
-docker compose logs -f edis       # app logs
-```
+- GitHub → **Actions** → **Deploy to AWS**
+- AWS console → **ECS** → **Clusters** → `edis` → **Services** → `edis` → **Deployments** and **Events**
+- AWS console → **CloudWatch** → **Log groups** → `/ecs/edis`: the `caddy/...` stream should show "certificate obtained successfully"
 
-Open **https://203-0-113-10.sslip.io**, sign up and try it.
+Then open **https://203-0-113-10.sslip.io** (your address), sign up and try it.
 
 **Anyone who finds the address can sign up**, and their questions use your OpenAI key. Each account is limited to 30 requests a minute and 100 a day, but there is no limit on the number of accounts. Keep the address to yourself, and keep the OpenAI spending limit on.
 
-## 8. Update to a new version
+## 6. Everyday tasks
 
-After pushing changes to GitHub:
+| Task | How |
+|---|---|
+| Release a new version | Push to `main`. CI runs, then **Deploy to AWS**. The site is down for a minute or two while the old copy stops and the new one starts. |
+| Read logs | CloudWatch → Log groups → `/ecs/edis` |
+| Change an API key | CloudShell: `aws ssm put-parameter --name /edis/OPENAI_API_KEY --type SecureString --overwrite --value 'sk-...'`, then ECS → `edis` service → **Update** → tick **Force new deployment** |
+| Open a shell on the instance | EC2 → Instances → `edis` → **Connect** → **Session Manager** → **Connect**. Data is in `/srv/edis/output`. |
+| Roll back | ECS → `edis` service → **Update** → choose an earlier task definition revision |
 
-```bash
-cd ~/edis && git pull
-cd deploy && docker compose up -d --build
-```
+## 7. Back up your data
 
-Accounts, knowledge bases and reports are kept: they live in Docker volumes, not in the image.
+Accounts, knowledge bases, chats and reports live in `/srv/edis/output` on the instance's disk. Take a snapshot of the disk:
 
-## 9. Back up your data
+EC2 → **Instances** → `edis` → **Storage** tab → click the volume ID → **Actions** → **Create snapshot**.
 
-On the server:
+Snapshots cost about $0.05 per GB a month and survive the instance being deleted, but not the AWS account being closed.
 
-```bash
-cd ~
-docker run --rm -v edis_edis-output:/data -v "$PWD":/backup alpine \
-  tar czf /backup/edis-output-$(date +%F).tgz -C /data .
-```
+## 8. Save credits when you're not using it
 
-Then on your Mac, copy it down:
-
-```bash
-scp -i ~/Downloads/edis-key.pem ubuntu@203.0.113.10:~/edis-output-*.tgz .
-```
-
-## 10. Save credits when you're not using it
-
-- **Stop** the instance (EC2 → Instances → Instance state → **Stop**). Compute charges stop, data is kept. The disk and the Elastic IP still cost a little.
-- **Start** it again later; Docker brings EDIS back up automatically.
-- To remove everything, **Terminate** the instance and **Release** the Elastic IP. That deletes all data.
+- **Pause:** ECS → `edis` service → **Update** → **Desired tasks** `0`, then EC2 → Instances → `edis` → **Stop**. The disk and the Elastic IP still cost a little.
+- **Resume:** **Start** the instance, wait a minute, then set **Desired tasks** back to `1`.
+- **Remove everything** (deletes all data):
+  1. In ECS, set the service to `0` and delete it, then delete the cluster.
+  2. Terminate the instance, and release the Elastic IP.
+  3. Delete the ECR repository, the `/edis/*` parameters, the log group, the `edis-web` security group and the three `edis-*` IAM roles.
 
 ## Troubleshooting
 
 | Symptom | Likely cause and fix |
 |---|---|
-| Browser can't connect | Security group is missing HTTP/HTTPS rules, or the containers aren't running (`docker compose ps`). |
-| Caddy logs show certificate errors | `EDIS_SITE` doesn't match the Elastic IP, or port 80 is blocked. Let's Encrypt needs port 80 open to verify. |
-| "Use EDIS from the same origin" (403) on login | The app thinks the request came over http while the browser used https. Open the site through Caddy (the `https://` address, not port 8080) and check `FORWARDED_ALLOW_IPS` is still set in `docker-compose.yml`. |
-| `edis` container keeps restarting | `docker compose logs edis`. Usually a missing key in `server.env` (e.g. `OPENAI_API_KEY required`). |
-| Browser console shows CORS errors | `CORS_ORIGINS` doesn't exactly match the address in the browser, including `https://`. |
-| Build stops with "Killed" | Out of memory; check the swap exists (`swapon --show`) and re-run `setup-server.sh`. |
-| Testing without HTTPS | Set `EDIS_SITE=:80` and `CORS_ORIGINS=http://203.0.113.10`, then `docker compose up -d`. Login cookies are not marked secure over plain http, so use this only briefly. |
+| **Deploy to AWS** is skipped | `AWS_ROLE_ARN` isn't set as a repository *variable* (not a secret), or CI failed. |
+| "Not authorized to perform sts:AssumeRoleWithWebIdentity" | The workflow ran on a branch other than `main`, or the repo name passed to `setup-aws.sh` was wrong. Re-run the script with the right `owner/repo`. |
+| ECS event: "unable to place a task… no container instance met all of its requirements" | The instance hasn't joined the cluster yet: ECS → `edis` → **Infrastructure** should list 1 container instance. Wait a few minutes after launch. If it never appears, check the instance is running and has the `edis-ecs-instance-role`. |
+| Task stops with "ResourceInitializationError… ssm" | A `/edis/...` parameter is missing. Re-run `setup-aws.sh`. |
+| `edis` container keeps restarting | CloudWatch `/ecs/edis`, stream `edis/...`. Usually a missing or wrong key (e.g. `OPENAI_API_KEY required`). |
+| Browser can't connect | The task isn't running (ECS → Tasks), or the Elastic IP isn't attached to the instance. |
+| Caddy log shows certificate errors | `/edis/EDIS_SITE` doesn't match the Elastic IP, or port 80 is closed. Let's Encrypt needs port 80 to verify. |
+| "Use EDIS from the same origin" (403) on login | The app thinks the request came over http while the browser used https. Open the `https://` address, and check `FORWARDED_ALLOW_IPS` is still `*` in the task definition. |
+| Browser console shows CORS errors | `/edis/CORS_ORIGINS` doesn't exactly match the address in the browser, including `https://`. |
+| `aws ecs wait services-stable` times out in the workflow | The first start can take longer than its 10-minute limit. Check ECS → Deployments: if it finishes, nothing else is needed. |
