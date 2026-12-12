@@ -24,6 +24,45 @@ flowchart LR
 
 **When the Free plan ends**, after 6 months or when the credits run out, AWS closes the account unless you upgrade. The server and all its data go with it. Back up first (step 9).
 
+## How this compares to ECR, ECS and IAM
+
+This guide and the usual ECR/ECS/IAM setup have the same goal: run the EDIS Docker image on AWS. This guide is the simplest version, "rent a computer and run Docker on it". ECR/ECS/IAM is the managed version, "hand AWS your image and tell it how to run it", which is closer to how companies deploy.
+
+### What each service does
+
+| AWS service | What it does | In this guide |
+|---|---|---|
+| **ECR** (Elastic Container Registry) | A private store for Docker images. You build the image once, push it to ECR, and servers pull it from there. | Not used. The server builds the image itself from the code on GitHub. |
+| **ECS** (Elastic Container Service) | AWS's container manager. A **task definition** describes what to run: image, memory, ports, environment variables and secrets. ECS runs it, restarts it if it crashes, and replaces it with new versions. It runs tasks on **Fargate** (AWS manages the servers) or on **EC2** (your own instances). | Not used. Docker Compose does a small version of this job on one machine. |
+| **IAM** (Identity and Access Management) | Permissions: who and what may do what. For example, "ECS may pull from ECR and read the OpenAI key", or "GitHub Actions may push images". | Barely used. You connect to the server over SSH. |
+
+### The usual ECS setup and its cost
+
+The setup most often taught is **Fargate + an Application Load Balancer (ALB) + EFS** for storage. It costs roughly $60–80 a month of credits, so $200 of Free plan credits lasts about 3 months. The load balancer alone is about $16+ a month.
+
+### An ECS version that fits the Free plan
+
+The same three services can be used for about the same cost as this guide, roughly $25–30 a month:
+
+1. **ECR:** GitHub Actions builds the image and pushes it to ECR on every push to `main`. Storing a ~1.5 GB image costs a few cents a month.
+2. **IAM:** two roles.
+   - One lets GitHub Actions push to ECR without storing AWS keys in GitHub (OpenID Connect).
+   - One lets ECS pull the image and read the API keys from **SSM Parameter Store**, which replaces `deploy/server.env`.
+3. **ECS on EC2:** one `t3.small` runs one copy of a task with two containers, EDIS and Caddy (for HTTPS).
+   - Data lives on that instance's disk.
+   - The service needs `minimumHealthyPercent: 0` and `maximumPercent: 100`, so ECS stops the old copy before starting the new one. Otherwise two copies would fight over ports 80 and 443, and EDIS must only ever run one copy.
+
+In that version, an ECS task definition and a GitHub Actions deploy job replace most of `deploy/`. Caddy and the production login setting (`AUTH_MODE=sqlite`) stay the same.
+
+### Which to choose
+
+| | This guide (EC2 + Docker Compose) | ECS on EC2 | Fargate + ALB + EFS |
+|---|---|---|---|
+| AWS services to learn | EC2 | EC2, ECR, ECS, IAM, SSM | ECR, ECS, Fargate, IAM, SSM, ALB, EFS, VPC |
+| How a new version goes live | `git pull` and `docker compose up` on the server | Automatic: push to `main` → CI → ECR → ECS | Automatic, as for ECS on EC2 |
+| Approximate cost | $25–30 a month | $25–30 a month | $60–80 a month |
+| Best for | Getting online quickly | Learning ECR/ECS/IAM on the Free plan | Production with more users |
+
 ---
 
 ## 1. Set a budget alert (do this first)
