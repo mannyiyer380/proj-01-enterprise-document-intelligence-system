@@ -66,6 +66,7 @@ The setup taught most often is **Fargate + an Application Load Balancer + EFS**.
 
 | File | Purpose |
 |---|---|
+| [deploy/ecs/check-permissions.sh](../deploy/ecs/check-permissions.sh) | Optional check, run in CloudShell before setup. Confirms the account allows everything `setup-aws.sh` does, for example in an account inside an AWS Organization whose rules (service control policies) block some actions. Leaves nothing behind. |
 | [deploy/ecs/setup-aws.sh](../deploy/ecs/setup-aws.sh) | One-time setup, run in AWS CloudShell. Creates everything below; safe to run again. |
 | [deploy/ecs/task-definition.json](../deploy/ecs/task-definition.json) | The ECS task definition. `__ACCOUNT_ID__`, `__REGION__` and `__IMAGE__` are filled in when it is registered. |
 | [deploy/ecs/instance-user-data.sh](../deploy/ecs/instance-user-data.sh) | Runs once when the instance first boots: joins the cluster, creates `/srv/edis`, adds swap. |
@@ -90,8 +91,11 @@ In CloudShell:
 ```bash
 git clone https://github.com/mannyiyer380/proj-01-enterprise-document-intelligence-system.git edis
 cd edis/deploy/ecs
+bash check-permissions.sh     # optional: confirms nothing the setup needs is blocked
 bash setup-aws.sh mannyiyer380/proj-01-enterprise-document-intelligence-system
 ```
+
+If `check-permissions.sh` reports anything as BLOCKED, the account has a rule against it (usually an AWS Organizations service control policy). Fix that before running the setup.
 
 The script prints each step as it goes:
 
