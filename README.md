@@ -56,11 +56,11 @@ tests/                   # Pytest suite (model calls are mocked)
 | API | ✅ | FastAPI endpoints for upload, streaming chat, analysis, comparison, review, reports, background jobs and health checks. |
 | AI | ✅ | LangChain and LangGraph workflows. OpenAI is the default provider; Groq and Gemini can be selected with `LLM_PROVIDER`. |
 | Data | ✅ | Chroma vector index, SQLite for accounts and request limits, and local JSON storage for chat history, reports and review decisions. |
-| Cloud / deployment | ⏳ | A Dockerfile is available and CI builds the image on every push. AWS ECS Fargate deployment is pending. |
+| Cloud / deployment | ✅ | A Dockerfile is available and CI builds the image on every push. `deploy/` runs it on one AWS EC2 server behind Caddy for HTTPS ([guide](docs/DEPLOY_AWS.md)). |
 | Monitoring / tracing | ✅ | `structlog` JSONL logs, request IDs and optional LangSmith traces. Infrastructure dashboards and alerts are pending. |
 | Evaluation | ✅ | An offline Document Chat benchmark that checks facts, citations, missing evidence and routing. |
 | Security | ✅ | Login, password hashing, JWT support, session ownership, upload validation, request limits and trace masking. |
-| Testing | ✅ | GitHub Actions runs Flake8, pytest, `pip-audit`, Bandit and a Docker build on pushes and pull requests. 67 tests pass locally. |
+| Testing | ✅ | GitHub Actions runs Flake8, pytest, `pip-audit`, Bandit and a Docker build on pushes and pull requests. 70 tests pass locally. |
 
 ### Features
 
@@ -251,5 +251,6 @@ Deleting a session removes its uploads, parsed copies and index. Delete `output/
 
 ## Production notes
 
-- `APP_ENV=production` requires `AUTH_MODE=jwt` and a `JWT_SECRET` of at least 32 characters.
+- `APP_ENV=production` accepts `AUTH_MODE=sqlite` (built-in login page) or `AUTH_MODE=jwt` (with a `JWT_SECRET` of at least 32 characters). It refuses `local`, which has no login.
+- To deploy on a single AWS EC2 server with HTTPS, follow [docs/DEPLOY_AWS.md](docs/DEPLOY_AWS.md). The files it uses are in `deploy/`.
 - Never commit `.env`. Only `.env.example` belongs in git.

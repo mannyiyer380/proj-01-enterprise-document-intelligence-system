@@ -146,8 +146,8 @@ class Settings:
             raise ValueError("APP_ENV must be development, test or production")
         if self.auth_mode not in ("sqlite", "local", "jwt"):
             raise ValueError("AUTH_MODE must be sqlite, local or jwt")
-        if self.app_env == "production" and self.auth_mode != "jwt":
-            raise ValueError("Production requires AUTH_MODE=jwt")
+        if self.app_env == "production" and self.auth_mode == "local":
+            raise ValueError("Production requires AUTH_MODE=sqlite or jwt; local mode has no login")
         if self.auth_mode == "jwt" and len(self.jwt_secret) < 32:
             raise ValueError("JWT_SECRET must be at least 32 characters in jwt mode")
         if self.llm_provider not in ("google", "groq", "openai"):

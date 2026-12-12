@@ -1,0 +1,7 @@
+# EDIS_SITE comes from server.env.
+#   https with a free certificate:  EDIS_SITE=203-0-113-10.sslip.io  (or your own domain)
+#   plain http for a first test:    EDIS_SITE=:80
+{$EDIS_SITE} {
+	encode gzip
+	reverse_proxy edis:8080
+}

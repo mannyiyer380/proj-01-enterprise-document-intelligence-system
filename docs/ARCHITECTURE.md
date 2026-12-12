@@ -670,7 +670,7 @@ flowchart LR
     M -- jwt --> J["Verify Bearer token (HS256):<br/>exp, iss, aud, sub required"] --> S["owner = token sub claim"]
 ```
 
-`APP_ENV=production` refuses to start unless `AUTH_MODE=jwt`.
+`APP_ENV=production` refuses to start in `local` mode, because it has no login. `sqlite` and `jwt` are both allowed.
 
 ### Built-in accounts (`sqlite` mode), in [`accounts.py`](../app/services/accounts.py)
 
@@ -853,6 +853,7 @@ The suite uses `pytest` with **mocked model responses**, so it needs no API keys
 | `test_document_analysis_compare_graphs.py` | Custom instructions reach the model and get separate cache entries, per-user instruction defaults, reviews are owned and independent of cached results, Request changes regenerates from the saved note and original files, saved reports survive a restart and are searchable per owner, old review records stay readable, shifted PDF pages align with additions/removals, long analysis splits and merges in order, short vs long text comparison modes |
 | `test_api_security.py` | Login/logout and the cross-origin block, ownership hiding other users' data, knowledge bases listed only for their owner, owner-scoped report downloads and page previews, JWT mode, upload validation, per-account rate and daily limits, the login-attempt limit, the streaming endpoint, background jobs owned and limited per user, Load Dataset listing files without indexing them until a named knowledge base is created |
 | `test_ingestion_recovery.py` | A failed first upload isn't published and can rebuild with new embeddings, a failed later upload leaves the index searchable, dataset reuse, session and single-document deletion clean up everything, the retrieval floor and re-rank |
+| `test_production_settings.py` | Production mode accepts built-in accounts or JWT and refuses the no-login `local` mode |
 | `test_report_export.py` | PDF and Word export for analysis and comparison reports |
 | `test_documentation_page.py` | `/docs` renders the README with a table of contents, `/api-reference` keeps Swagger, and script tags and `javascript:` links are stripped |
 | `test_model_provider_config.py` | OpenAI is the default even when other keys exist, a missing key fails instead of falling back, per-provider model IDs, the chat-only override, shared generation settings, provider-neutral rate-limit errors |
@@ -931,10 +932,10 @@ The image installs `libgomp1` (needed by fastembed's ONNX runtime on slim images
 | Custom instructions, reports with PDF/Word export, human review with revisions, result caching | Implemented |
 | Background jobs, request limits, retrieval floor and re-rank | Implemented |
 | Structured logs, error diagnostics, provider-neutral errors, optional LangSmith tracing | Implemented |
-| Automated tests and CI | 67 tests passing locally; CI adds a dependency audit, Bandit and a Docker build |
+| Automated tests and CI | 70 tests passing locally; CI adds a dependency audit, Bandit and a Docker build |
 | Offline chat evaluation | Implemented (seven cases) |
 | Docker | Built by CI; not yet run as a container |
-| Cloud deployment (AWS ECS) | Not started |
+| Cloud deployment (AWS) | Files and guide ready for one EC2 server behind Caddy ([DEPLOY_AWS.md](DEPLOY_AWS.md)); not yet deployed |
 | MCP client/server, LLM gateway | Not started; the app calls providers directly |
 | Scale | Single server, single worker (local files, in-process locks, cache and job queue) |
 
